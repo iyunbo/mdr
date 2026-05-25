@@ -4,7 +4,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Paragraph, Wrap},
 };
 use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use std::collections::HashMap;
@@ -75,7 +75,9 @@ pub fn render(
                 Line::from(spans)
             })
             .collect();
-        let paragraph = Paragraph::new(numbered).scroll((params.scroll, 0));
+        let paragraph = Paragraph::new(numbered)
+            .wrap(Wrap { trim: false })
+            .scroll((params.scroll, 0));
         frame.render_widget(paragraph, body_area);
         (digits + 1) as u16
     } else {
@@ -85,7 +87,9 @@ pub fn render(
             .enumerate()
             .map(|(i, line)| Line::from(render_spans(i, line, selected)))
             .collect();
-        let paragraph = Paragraph::new(lines).scroll((params.scroll, 0));
+        let paragraph = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((params.scroll, 0));
         frame.render_widget(paragraph, body_area);
         0
     };
@@ -244,4 +248,43 @@ fn evict_if_full(cache: &mut HashMap<PathBuf, StatefulProtocol>, keep: &PathBuf)
 fn load_image(picker: &Picker, path: &PathBuf) -> Option<StatefulProtocol> {
     let img = image::ImageReader::open(path).ok()?.decode().ok()?;
     Some(picker.new_resize_protocol(img))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn wraps_long_preview_lines_instead_of_truncating() {
+        let mut terminal = Terminal::new(TestBackend::new(10, 4)).unwrap();
+        let lines = vec![Line::from(Span::raw("一二三四五六"))];
+        let mut image_cache = HashMap::new();
+
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    PreviewParams {
+                        lines: &lines,
+                        images: &[],
+                        links: &[],
+                        selected_link: None,
+                        scroll: 0,
+                        title: "t",
+                        show_line_numbers: false,
+                        line_number_color: Color::DarkGray,
+                    },
+                    None,
+                    &mut image_cache,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.cell((0, 1)).unwrap().symbol(), "一");
+        assert_eq!(buffer.cell((8, 1)).unwrap().symbol(), "五");
+        assert_eq!(buffer.cell((0, 2)).unwrap().symbol(), "六");
+    }
 }
