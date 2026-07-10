@@ -73,8 +73,8 @@ pub struct ParseResult {
     pub links: Vec<LinkRef>,
 }
 
-pub fn color_from_str(s: &str) -> Color {
-    match s.to_lowercase().as_str() {
+pub fn parse_color(s: &str) -> Option<Color> {
+    Some(match s.to_ascii_lowercase().as_str() {
         "red" => Color::Red,
         "green" => Color::Green,
         "blue" => Color::Blue,
@@ -91,8 +91,16 @@ pub fn color_from_str(s: &str) -> Color {
         "lightcyan" | "light_cyan" => Color::LightCyan,
         "lightyellow" | "light_yellow" => Color::LightYellow,
         "lightmagenta" | "light_magenta" => Color::LightMagenta,
-        _ => Color::White,
-    }
+        _ => return None,
+    })
+}
+
+pub fn color_from_str(s: &str) -> Color {
+    parse_color(s).unwrap_or(Color::White)
+}
+
+pub fn syntax_theme_exists(name: &str) -> bool {
+    highlight::find_theme(name).is_some()
 }
 
 #[cfg(test)]
@@ -847,6 +855,18 @@ mod tests {
         assert_eq!(color_from_str("red"), Color::Red);
         assert_eq!(color_from_str("CYAN"), Color::Cyan);
         assert_eq!(color_from_str("not_a_color"), Color::White);
+    }
+
+    #[test]
+    fn unknown_color_is_rejected_instead_of_becoming_white() {
+        assert_eq!(parse_color("not-a-color"), None);
+        assert_eq!(color_from_str("not-a-color"), Color::White);
+    }
+
+    #[test]
+    fn syntax_theme_validation_uses_highlight_registry() {
+        assert!(syntax_theme_exists("base16-ocean.dark"));
+        assert!(!syntax_theme_exists("not-a-theme"));
     }
 
     #[test]

@@ -44,16 +44,21 @@ enum LoadIntent {
     },
 }
 
+fn combine_startup_warnings(app: &mut App, mut warnings: Vec<String>) -> Vec<String> {
+    warnings.extend(app.take_startup_warnings());
+    app.status_message = warnings.first().cloned();
+    warnings
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let loaded = config::load();
-    for warning in &loaded.warnings {
+    let config::LoadedConfig { config, warnings } = config::load();
+    let mut app = App::new(config);
+    let startup_warnings = combine_startup_warnings(&mut app, warnings);
+    for warning in &startup_warnings {
         eprintln!("{warning}");
     }
-    let first_warning = loaded.warnings.first().cloned();
-    let mut app = App::new(loaded.config);
-    app.status_message = first_warning;
 
     let startup_file = match cli.path {
         Some(ref path) if path.is_file() => Some(path.clone()),
@@ -446,6 +451,24 @@ mod tests {
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn app_warnings_follow_config_parse_warnings_at_startup() {
+        let mut cfg = Config::default();
+        cfg.theme.heading_color = "not-a-color".into();
+        let mut app = App::new(cfg);
+
+        let warnings = combine_startup_warnings(&mut app, vec!["Config parse error".into()]);
+
+        assert_eq!(
+            warnings,
+            [
+                "Config parse error",
+                "Unknown theme color 'not-a-color' for heading_color",
+            ]
+        );
+        assert_eq!(app.status_message.as_deref(), Some("Config parse error"));
     }
 
     #[test]

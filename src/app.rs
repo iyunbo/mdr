@@ -99,6 +99,7 @@ pub struct App {
     pub pending_g: bool,
     pub selected_link: Option<usize>,
     pub status_message: Option<String>,
+    pub startup_warnings: Vec<String>,
     pub picker: Option<Picker>,
     pub image_cache: HashMap<PathBuf, StatefulProtocol>,
     /// Body area of the preview pane from the last frame, used to map mouse
@@ -141,7 +142,26 @@ pub enum NavDir {
 
 impl App {
     pub fn new(config: Config) -> Self {
-        let keymap = keys::build_keymap(&config);
+        let keys::KeymapResult {
+            keymap,
+            warnings: mut startup_warnings,
+        } = keys::build_keymap(&config);
+        for (field, value) in [
+            ("h1_color", config.theme.h1_color.as_str()),
+            ("heading_color", config.theme.heading_color.as_str()),
+            ("code_color", config.theme.code_color.as_str()),
+            ("line_number_color", config.theme.line_number_color.as_str()),
+        ] {
+            if markdown::parse_color(value).is_none() {
+                startup_warnings.push(format!("Unknown theme color '{value}' for {field}"));
+            }
+        }
+        if !markdown::syntax_theme_exists(&config.theme.syntax_theme) {
+            startup_warnings.push(format!(
+                "Unknown syntax theme '{}'",
+                config.theme.syntax_theme
+            ));
+        }
         let render_cfg = markdown::RenderConfig {
             h1_color: markdown::color_from_str(&config.theme.h1_color),
             heading_color: markdown::color_from_str(&config.theme.heading_color),
@@ -179,9 +199,14 @@ impl App {
             tree_index: None,
             render_cfg,
             status_message: None,
+            startup_warnings,
             picker: None,
             image_cache: HashMap::new(),
         }
+    }
+
+    pub fn take_startup_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.startup_warnings)
     }
 
     pub fn quit(&mut self) {
@@ -979,6 +1004,44 @@ mod tests {
             );
         }
         app
+    }
+
+    #[test]
+    fn app_reports_every_invalid_theme_value_in_stable_order() {
+        let mut cfg = Config::default();
+        cfg.theme.h1_color = "bad-h1".into();
+        cfg.theme.heading_color = "bad-heading".into();
+        cfg.theme.code_color = "bad-code".into();
+        cfg.theme.line_number_color = "bad-line-number".into();
+        cfg.theme.syntax_theme = "not-a-theme".into();
+
+        let app = App::new(cfg);
+
+        assert_eq!(
+            app.startup_warnings,
+            [
+                "Unknown theme color 'bad-h1' for h1_color",
+                "Unknown theme color 'bad-heading' for heading_color",
+                "Unknown theme color 'bad-code' for code_color",
+                "Unknown theme color 'bad-line-number' for line_number_color",
+                "Unknown syntax theme 'not-a-theme'",
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_warnings_can_be_drained() {
+        let mut cfg = Config::default();
+        cfg.theme.heading_color = "not-a-color".into();
+        let mut app = App::new(cfg);
+
+        let warnings = app.take_startup_warnings();
+
+        assert_eq!(
+            warnings,
+            ["Unknown theme color 'not-a-color' for heading_color"]
+        );
+        assert!(app.startup_warnings.is_empty());
     }
 
     #[test]

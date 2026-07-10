@@ -26,6 +26,31 @@ pub enum Action {
     NavForward,
 }
 
+impl Action {
+    pub const ALL: &'static [(&'static str, Action)] = &[
+        ("quit", Action::Quit),
+        ("down", Action::Down),
+        ("up", Action::Up),
+        ("top", Action::Top),
+        ("bottom", Action::Bottom),
+        ("halfpage_down", Action::HalfPageDown),
+        ("halfpage_up", Action::HalfPageUp),
+        ("page_down", Action::PageDown),
+        ("page_up", Action::PageUp),
+        ("activate", Action::Activate),
+        ("back", Action::Back),
+        ("search_forward", Action::SearchForward),
+        ("search_backward", Action::SearchBackward),
+        ("repeat_next", Action::RepeatNext),
+        ("repeat_prev", Action::RepeatPrev),
+        ("line_jump_prompt", Action::LineJumpPrompt),
+        ("next_link", Action::NextLink),
+        ("prev_link", Action::PrevLink),
+        ("nav_back", Action::NavBack),
+        ("nav_forward", Action::NavForward),
+    ];
+}
+
 pub type KeyCombo = (KeyCode, KeyModifiers);
 
 /// Normalize a (KeyCode, KeyModifiers) pair so character keys never
@@ -114,19 +139,62 @@ pub fn parse_action(s: &str) -> Option<Action> {
     }
 }
 
-pub fn build_keymap(config: &Config) -> HashMap<KeyCombo, Action> {
-    let mut map = HashMap::new();
-    for (name, binding) in &config.keys {
-        let Some(action) = parse_action(name) else {
-            continue;
-        };
-        for key_str in binding.as_slice() {
-            if let Some(combo) = parse_key(key_str) {
-                map.insert(combo, action);
+pub struct KeymapResult {
+    pub keymap: HashMap<KeyCombo, Action>,
+    pub warnings: Vec<String>,
+}
+
+pub fn build_keymap(config: &Config) -> KeymapResult {
+    let mut keymap = HashMap::new();
+    let mut owners = HashMap::new();
+    let mut warnings = Vec::new();
+
+    for &(action_name, action) in Action::ALL {
+        let mut configured_names: Vec<&str> = config
+            .keys
+            .keys()
+            .filter(|name| parse_action(name) == Some(action))
+            .map(String::as_str)
+            .collect();
+        configured_names.sort_by_key(|name| (*name != action_name, *name));
+
+        for configured_name in configured_names {
+            let binding = &config.keys[configured_name];
+            for key_str in binding.as_slice() {
+                let Some(combo) = parse_key(key_str) else {
+                    warnings.push(format!(
+                        "Invalid key '{key_str}' for action '{configured_name}'"
+                    ));
+                    continue;
+                };
+                if let Some(&(owner_name, owner_action)) = owners.get(&combo) {
+                    if owner_action != action {
+                        warnings.push(format!(
+                            "Duplicate key '{key_str}' for action '{configured_name}'; already owned by '{owner_name}'"
+                        ));
+                    }
+                    continue;
+                }
+                keymap.insert(combo, action);
+                owners.insert(combo, (action_name, action));
             }
         }
     }
-    map
+
+    let mut unknown_actions: Vec<&str> = config
+        .keys
+        .keys()
+        .filter(|name| parse_action(name).is_none())
+        .map(String::as_str)
+        .collect();
+    unknown_actions.sort_unstable();
+    warnings.extend(
+        unknown_actions
+            .into_iter()
+            .map(|name| format!("Unknown action '{name}'")),
+    );
+
+    KeymapResult { keymap, warnings }
 }
 
 #[cfg(test)]
@@ -184,7 +252,8 @@ mod tests {
     #[test]
     fn test_build_keymap_from_default_config() {
         let cfg = Config::default();
-        let map = build_keymap(&cfg);
+        let result = build_keymap(&cfg);
+        let map = result.keymap;
         assert_eq!(
             map.get(&(KeyCode::Char('q'), KeyModifiers::NONE)),
             Some(&Action::Quit)
@@ -231,5 +300,108 @@ mod tests {
         );
         // `g` is no longer a single-key binding; the chord is handled in main.rs.
         assert_eq!(map.get(&(KeyCode::Char('g'), KeyModifiers::NONE)), None);
+        assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn action_all_has_declaration_order() {
+        assert_eq!(
+            Action::ALL,
+            &[
+                ("quit", Action::Quit),
+                ("down", Action::Down),
+                ("up", Action::Up),
+                ("top", Action::Top),
+                ("bottom", Action::Bottom),
+                ("halfpage_down", Action::HalfPageDown),
+                ("halfpage_up", Action::HalfPageUp),
+                ("page_down", Action::PageDown),
+                ("page_up", Action::PageUp),
+                ("activate", Action::Activate),
+                ("back", Action::Back),
+                ("search_forward", Action::SearchForward),
+                ("search_backward", Action::SearchBackward),
+                ("repeat_next", Action::RepeatNext),
+                ("repeat_prev", Action::RepeatPrev),
+                ("line_jump_prompt", Action::LineJumpPrompt),
+                ("next_link", Action::NextLink),
+                ("prev_link", Action::PrevLink),
+                ("nav_back", Action::NavBack),
+                ("nav_forward", Action::NavForward),
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_binding_has_fixed_winner_and_warning() {
+        let mut cfg = Config::default();
+        cfg.keys
+            .insert("down".into(), crate::config::KeyBinding::Single("q".into()));
+
+        let result = build_keymap(&cfg);
+
+        assert_eq!(
+            result.keymap[&(KeyCode::Char('q'), KeyModifiers::NONE)],
+            Action::Quit
+        );
+        assert_eq!(
+            result.warnings,
+            ["Duplicate key 'q' for action 'down'; already owned by 'quit'"]
+        );
+    }
+
+    #[test]
+    fn action_aliases_remain_supported() {
+        let mut cfg = Config::default();
+        cfg.keys.insert(
+            "scroll_down".into(),
+            crate::config::KeyBinding::Single("x".into()),
+        );
+        cfg.keys.insert(
+            "history_back".into(),
+            crate::config::KeyBinding::Single("y".into()),
+        );
+
+        let result = build_keymap(&cfg);
+
+        assert_eq!(
+            result.keymap[&(KeyCode::Char('x'), KeyModifiers::NONE)],
+            Action::Down
+        );
+        assert_eq!(
+            result.keymap[&(KeyCode::Char('y'), KeyModifiers::NONE)],
+            Action::NavBack
+        );
+    }
+
+    #[test]
+    fn invalid_actions_and_keys_are_reported_in_stable_order() {
+        let mut cfg = Config::default();
+        cfg.keys.insert(
+            "up".into(),
+            crate::config::KeyBinding::Single("Ctrl++".into()),
+        );
+        cfg.keys.insert(
+            "down".into(),
+            crate::config::KeyBinding::Single("Alt++".into()),
+        );
+        cfg.keys
+            .insert("zeta".into(), crate::config::KeyBinding::Single("z".into()));
+        cfg.keys.insert(
+            "alpha".into(),
+            crate::config::KeyBinding::Single("a".into()),
+        );
+
+        let result = build_keymap(&cfg);
+
+        assert_eq!(
+            result.warnings,
+            [
+                "Invalid key 'Alt++' for action 'down'",
+                "Invalid key 'Ctrl++' for action 'up'",
+                "Unknown action 'alpha'",
+                "Unknown action 'zeta'",
+            ]
+        );
     }
 }
