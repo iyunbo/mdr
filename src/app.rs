@@ -27,6 +27,33 @@ pub struct SearchInput {
     pub buffer: String,
 }
 
+struct SearchTargetLine {
+    folded: String,
+    source_offsets: Vec<usize>,
+}
+
+impl SearchTargetLine {
+    fn from_chars(chars: impl IntoIterator<Item = char>) -> Self {
+        let mut folded = String::new();
+        let mut source_offsets = Vec::new();
+        for (source_offset, ch) in chars.into_iter().enumerate() {
+            for folded_ch in ch.to_lowercase() {
+                folded.push(folded_ch);
+                source_offsets.push(source_offset);
+            }
+        }
+        Self {
+            folded,
+            source_offsets,
+        }
+    }
+
+    fn source_offset_at_byte(&self, byte_offset: usize) -> Option<usize> {
+        let folded_char_offset = self.folded.get(..byte_offset)?.chars().count();
+        self.source_offsets.get(folded_char_offset).copied()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LineJumpPrompt {
     pub buffer: String,
@@ -407,18 +434,16 @@ impl App {
 
     /// Pre-lowercased search target for the current state. Lowercasing once
     /// here avoids re-lowercasing each candidate line during the match loop.
-    fn search_target_lines_lower(&mut self) -> Vec<String> {
+    fn search_target_lines_lower(&mut self) -> Vec<SearchTargetLine> {
         match self.state {
             AppState::Viewing => self
                 .parse_current()
                 .lines
                 .iter()
                 .map(|line| {
-                    let mut s = String::new();
-                    for span in &line.spans {
-                        s.push_str(span.content.as_ref());
-                    }
-                    s.to_lowercase()
+                    SearchTargetLine::from_chars(
+                        line.spans.iter().flat_map(|span| span.content.chars()),
+                    )
                 })
                 .collect(),
             AppState::Browsing => {
@@ -426,7 +451,9 @@ impl App {
                     return Vec::new();
                 };
                 let mut names = Vec::new();
-                tree.visit_visible(0, &mut |_, n| names.push(n.name().to_lowercase()));
+                tree.visit_visible(0, &mut |_, n| {
+                    names.push(SearchTargetLine::from_chars(n.name().chars()));
+                });
                 names
             }
             AppState::Loading => Vec::new(),
@@ -506,8 +533,10 @@ impl App {
         };
 
         for i in order {
-            if let Some(byte_offset) = lines[i].find(&q) {
-                let char_offset = lines[i][..byte_offset].chars().count();
+            if let Some(byte_offset) = lines[i].folded.find(&q) {
+                let char_offset = lines[i]
+                    .source_offset_at_byte(byte_offset)
+                    .expect("non-empty search matches start at a folded character");
                 self.jump_to(i, char_offset);
                 return true;
             }
@@ -965,6 +994,21 @@ mod tests {
         }
         app.confirm_search();
         assert_eq!(app.scroll, 1);
+    }
+
+    #[test]
+    fn search_lowercase_expansion_uses_original_character_offset() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "İtarget".to_string(), None);
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 2, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 2, 2));
+        app.start_search(SearchDirection::Forward);
+        for ch in "target".chars() {
+            app.search_input_push(ch);
+        }
+        app.confirm_search();
+        assert_eq!(app.scroll, 0);
     }
 
     #[test]

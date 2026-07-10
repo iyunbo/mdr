@@ -68,12 +68,12 @@ pub fn render(
         params.show_line_numbers,
         params.line_number_color,
     );
-    debug_assert_eq!(layout.gutter_width(), layout.map().gutter_width());
     let start = params.scroll.min(layout.total_rows());
     let end = start
         .saturating_add(body_area.height as usize)
         .min(layout.total_rows());
-    let visible = layout.rows()[start..end].to_vec();
+    let mut visible = layout.rows()[start..end].to_vec();
+    suppress_image_gutters(&mut visible, start, &layout, params.images);
     frame.render_widget(Paragraph::new(visible), body_area);
 
     if let Some(picker) = picker
@@ -93,6 +93,38 @@ pub fn render(
     RenderedPreview {
         body_area,
         map: layout.map().clone(),
+    }
+}
+
+fn suppress_image_gutters(
+    visible: &mut [Line<'static>],
+    visible_start: usize,
+    layout: &DisplayLayout,
+    images: &[ImageRef],
+) {
+    let gutter_width = layout.gutter_width();
+    if gutter_width == 0 {
+        return;
+    }
+    let visible_end = visible_start.saturating_add(visible.len());
+    let map = layout.map();
+
+    for image in images {
+        let logical_end = image.line_offset.saturating_add(image.height as usize);
+        for logical_line in image.line_offset..logical_end {
+            let Some(row_start) = map.row_for_logical(logical_line, 0) else {
+                continue;
+            };
+            let row_end = map
+                .row_for_logical(logical_line.saturating_add(1), 0)
+                .unwrap_or_else(|| layout.total_rows());
+            for display_row in row_start.max(visible_start)..row_end.min(visible_end) {
+                let line = &mut visible[display_row - visible_start];
+                if let Some(gutter) = line.spans.first_mut() {
+                    *gutter = Span::styled(" ".repeat(gutter_width as usize), gutter.style);
+                }
+            }
+        }
     }
 }
 
@@ -254,5 +286,50 @@ mod tests {
         let lines = vec![Line::from("abcdefghij"), Line::from("")];
         let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
         assert_eq!(image_display_row(layout.map(), 1), Some(3));
+    }
+
+    #[test]
+    fn image_rows_suppress_line_number_gutters_without_kitty() {
+        let mut terminal = Terminal::new(TestBackend::new(8, 6)).unwrap();
+        let lines = vec![
+            Line::from("ok"),
+            Line::from("abcdef"),
+            Line::from(""),
+            Line::from("after"),
+        ];
+        let images = vec![ImageRef {
+            path: PathBuf::from("missing.png"),
+            line_offset: 1,
+            height: 2,
+        }];
+        let mut image_cache = HashMap::new();
+
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    PreviewParams {
+                        lines: &lines,
+                        images: &images,
+                        links: &[],
+                        selected_link: None,
+                        scroll: 0,
+                        title: "t",
+                        show_line_numbers: true,
+                        line_number_color: Color::DarkGray,
+                    },
+                    None,
+                    &mut image_cache,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.cell((1, 1)).unwrap().symbol(), "1");
+        assert_eq!(buffer.cell((1, 2)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, 3)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, 4)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, 5)).unwrap().symbol(), "4");
     }
 }
