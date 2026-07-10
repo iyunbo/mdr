@@ -122,6 +122,15 @@ struct TableBuf {
     current_cell: Vec<Span<'static>>,
 }
 
+fn push_style(stack: &mut Vec<Style>, current: &mut Style, next: Style) {
+    stack.push(*current);
+    *current = next;
+}
+
+fn pop_style(stack: &mut Vec<Style>, current: &mut Style) {
+    *current = stack.pop().unwrap_or_default();
+}
+
 #[cfg(test)]
 pub fn parse_with_config(content: &str, config: &RenderConfig) -> Vec<Line<'static>> {
     parse_full_with(content, config, None).lines
@@ -141,6 +150,7 @@ pub fn parse_full_with(
     let mut links: Vec<LinkRef> = Vec::new();
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut current_style = Style::default();
+    let mut style_stack: Vec<Style> = Vec::new();
     let mut current_heading: Option<HeadingLevel> = None;
     let mut table: Option<TableBuf> = None;
     let code_border_style = Style::default().fg(Color::DarkGray);
@@ -150,30 +160,43 @@ pub fn parse_full_with(
     let mut current_image: Option<PendingImage> = None;
     let mut current_link: Option<PendingLink> = None;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
+    let mut quote_depth = 0usize;
+    let mut quote_prefix_pending = false;
 
     let parser = Parser::new_ext(content, Options::all());
     for event in parser {
         match event {
             Event::Start(Tag::Link { dest_url, .. }) => {
+                if quote_depth > 0 && quote_prefix_pending {
+                    push_span(
+                        Span::styled(
+                            "│ ".repeat(quote_depth),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        &mut spans,
+                        &mut table,
+                    );
+                    quote_prefix_pending = false;
+                }
                 // `record: false` inside tables — col offsets there index the
                 // cell buffer, not the line.
                 current_link = Some(PendingLink {
                     dest: dest_url.to_string(),
                     line_at_start: lines.len(),
                     col_start: current_line_chars(&spans),
-                    prev_style: current_style,
                     record: table.is_none(),
                 });
-                current_style = current_style
+                let link_style = current_style
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::UNDERLINED);
+                push_style(&mut style_stack, &mut current_style, link_style);
             }
             Event::End(TagEnd::Link) => {
-                if let Some(link) = current_link.take() {
-                    current_style = link.prev_style;
-                    if let Some(link_ref) = finalize_link(&link, &spans, &lines, base_dir) {
-                        links.push(link_ref);
-                    }
+                pop_style(&mut style_stack, &mut current_style);
+                if let Some(link) = current_link.take()
+                    && let Some(link_ref) = finalize_link(&link, &spans, &lines, base_dir)
+                {
+                    links.push(link_ref);
                 }
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
@@ -261,11 +284,33 @@ pub fn parse_full_with(
             Event::End(TagEnd::Item) if !spans.is_empty() => {
                 lines.push(Line::from(std::mem::take(&mut spans)));
             }
+            Event::TaskListMarker(done) => push_span(
+                Span::styled(
+                    if done { "[x] " } else { "[ ] " },
+                    Style::default().fg(Color::DarkGray),
+                ),
+                &mut spans,
+                &mut table,
+            ),
+            Event::Start(Tag::BlockQuote(_)) => {
+                quote_depth += 1;
+                quote_prefix_pending = true;
+            }
+            Event::End(TagEnd::BlockQuote) => {
+                quote_depth = quote_depth.saturating_sub(1);
+                quote_prefix_pending = quote_depth > 0;
+            }
             Event::Start(Tag::Strong) => {
-                current_style = current_style.add_modifier(Modifier::BOLD);
+                let strong_style = current_style.add_modifier(Modifier::BOLD);
+                push_style(&mut style_stack, &mut current_style, strong_style);
             }
             Event::Start(Tag::Emphasis) => {
-                current_style = current_style.add_modifier(Modifier::ITALIC);
+                let emphasis_style = current_style.add_modifier(Modifier::ITALIC);
+                push_style(&mut style_stack, &mut current_style, emphasis_style);
+            }
+            Event::Start(Tag::Strikethrough) => {
+                let strikethrough_style = current_style.add_modifier(Modifier::CROSSED_OUT);
+                push_style(&mut style_stack, &mut current_style, strikethrough_style);
             }
             Event::Start(Tag::Table(_)) => {
                 flush_block(&mut spans, &mut lines);
@@ -318,6 +363,17 @@ pub fn parse_full_with(
                 code_buffer.push_str(&text);
             }
             Event::Text(text) => {
+                if quote_depth > 0 && quote_prefix_pending {
+                    push_span(
+                        Span::styled(
+                            "│ ".repeat(quote_depth),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        &mut spans,
+                        &mut table,
+                    );
+                    quote_prefix_pending = false;
+                }
                 push_span(
                     Span::styled(text.to_string(), current_style),
                     &mut spans,
@@ -331,6 +387,24 @@ pub fn parse_full_with(
                     &mut table,
                 );
             }
+            Event::Rule => {
+                flush_block(&mut spans, &mut lines);
+                lines.push(Line::from(Span::styled(
+                    "────────────────",
+                    Style::default().fg(Color::DarkGray),
+                )));
+                lines.push(Line::default());
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => push_span(
+                Span::styled(raw.to_string(), Style::default().fg(Color::DarkGray)),
+                &mut spans,
+                &mut table,
+            ),
+            Event::FootnoteReference(name) => push_span(
+                Span::styled(format!("[^{name}]"), Style::default().fg(Color::Cyan)),
+                &mut spans,
+                &mut table,
+            ),
             Event::End(TagEnd::Heading(_)) => {
                 let level = current_heading.take().unwrap_or(HeadingLevel::H1);
                 let text_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
@@ -352,9 +426,12 @@ pub fn parse_full_with(
                     flush_block(&mut spans, &mut lines);
                 }
                 current_style = Style::default();
+                quote_prefix_pending = quote_depth > 0;
             }
-            Event::End(TagEnd::Strong) | Event::End(TagEnd::Emphasis) => {
-                current_style = Style::default();
+            Event::End(TagEnd::Strong)
+            | Event::End(TagEnd::Emphasis)
+            | Event::End(TagEnd::Strikethrough) => {
+                pop_style(&mut style_stack, &mut current_style);
             }
             Event::End(TagEnd::Table) => {
                 if let Some(buf) = table.take() {
@@ -382,8 +459,11 @@ pub fn parse_full_with(
                     t.current_row.push(cell);
                 }
             }
-            Event::SoftBreak | Event::HardBreak if table.is_none() && !spans.is_empty() => {
-                lines.push(Line::from(std::mem::take(&mut spans)));
+            Event::SoftBreak | Event::HardBreak if table.is_none() => {
+                if !spans.is_empty() {
+                    lines.push(Line::from(std::mem::take(&mut spans)));
+                }
+                quote_prefix_pending = quote_depth > 0;
             }
             _ => {}
         }
@@ -408,7 +488,6 @@ struct PendingLink {
     dest: String,
     line_at_start: usize,
     col_start: usize,
-    prev_style: Style,
     record: bool,
 }
 
@@ -804,6 +883,97 @@ mod tests {
             .flat_map(|l| l.spans.iter())
             .any(|s| s.style.add_modifier.contains(Modifier::BOLD));
         assert!(has_bold, "Expected at least one BOLD span");
+    }
+
+    #[test]
+    fn nested_emphasis_restores_outer_bold() {
+        let result = parse_full("**bold *italic* still bold**");
+        let span = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == " still bold")
+            .expect("expected text after the nested emphasis");
+        assert!(span.style.add_modifier.contains(Modifier::BOLD));
+        assert!(!span.style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn nested_strikethrough_restores_outer_emphasis() {
+        let result = parse_full("*italic ~~both~~ still italic*");
+        let both = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "both")
+            .expect("expected nested strikethrough text");
+        assert!(both.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(both.style.add_modifier.contains(Modifier::CROSSED_OUT));
+
+        let outer = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == " still italic")
+            .expect("expected text after the nested strikethrough");
+        assert!(outer.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(!outer.style.add_modifier.contains(Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn nested_link_restores_styles_and_keeps_offsets() {
+        let result = parse_full_with(
+            "*prefix [**bold** tail](doc.md) suffix*",
+            &RenderConfig::default(),
+            Some(Path::new("/notes")),
+        );
+
+        let tail = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == " tail")
+            .expect("expected link text after nested strong text");
+        assert_eq!(tail.style.fg, Some(Color::Cyan));
+        assert!(tail.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(tail.style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!tail.style.add_modifier.contains(Modifier::BOLD));
+
+        let suffix = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == " suffix")
+            .expect("expected text after the nested link");
+        assert_eq!(suffix.style.fg, None);
+        assert!(suffix.style.add_modifier.contains(Modifier::ITALIC));
+        assert!(!suffix.style.add_modifier.contains(Modifier::UNDERLINED));
+
+        assert_eq!(result.links.len(), 1);
+        assert_eq!(result.links[0].line, 0);
+        assert_eq!(result.links[0].col_start, "prefix ".chars().count());
+        assert_eq!(result.links[0].col_end, "prefix bold tail".chars().count());
+        assert_eq!(
+            result.links[0].target,
+            LinkTarget::Local(PathBuf::from("/notes/doc.md"))
+        );
+    }
+
+    #[test]
+    fn block_quote_link_offsets_exclude_the_quote_prefix() {
+        let result = parse_full_with(
+            "> [docs](readme.md)",
+            &RenderConfig::default(),
+            Some(Path::new("/notes")),
+        );
+        assert_eq!(result.links.len(), 1);
+        assert_eq!(result.links[0].line, 0);
+        assert_eq!(result.links[0].col_start, "│ ".chars().count());
+        assert_eq!(result.links[0].col_end, "│ docs".chars().count());
+        assert_eq!(
+            result.links[0].target,
+            LinkTarget::Local(PathBuf::from("/notes/readme.md"))
+        );
     }
 
     #[test]
@@ -1217,6 +1387,106 @@ mod tests {
                 .iter()
                 .any(|t| t.contains("alpha") && t.contains("beta"))
         );
+    }
+
+    #[test]
+    fn task_list_markers_are_visible() {
+        let result = parse_full("- [x] done\n- [ ] todo\n");
+        let text = flatten_text(&result.lines);
+        assert!(text.contains("[x] done"), "got: {text:?}");
+        assert!(text.contains("[ ] todo"), "got: {text:?}");
+
+        for marker in ["[x] ", "[ ] "] {
+            let span = result
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.as_ref() == marker)
+                .unwrap_or_else(|| panic!("expected visible task marker {marker:?}"));
+            assert_eq!(span.style.fg, Some(Color::DarkGray));
+        }
+    }
+
+    #[test]
+    fn horizontal_rule_is_visible() {
+        let result = parse_full("before\n\n---\n\nafter");
+        let text = flatten_text(&result.lines);
+        assert!(text.contains("before"));
+        assert!(text.contains("after"));
+        let rule = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "────────────────")
+            .expect("expected a visible horizontal rule");
+        assert_eq!(rule.style.fg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn block_quote_prefixes_multiline_and_nested_lines() {
+        let md = "> first\n> second\n>\n> > nested\n> > nested again\n>\n> last\n";
+        let result = parse_full(md);
+        let rendered: Vec<String> = result
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+
+        assert!(
+            rendered.iter().any(|line| line == "│ first"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| line == "│ second"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| line == "│ │ nested"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| line == "│ │ nested again"),
+            "{rendered:?}"
+        );
+        assert!(rendered.iter().any(|line| line == "│ last"), "{rendered:?}");
+    }
+
+    #[test]
+    fn raw_and_inline_html_are_visible() {
+        let md = "<section>\nraw\n</section>\n\ntext <span>inline</span>";
+        let result = parse_full(md);
+        let text = flatten_text(&result.lines);
+        assert!(text.contains("<section>\nraw\n</section>"), "got: {text:?}");
+        assert!(text.contains("text <span>inline</span>"), "got: {text:?}");
+
+        for html in ["<section>", "raw", "</section>", "<span>", "</span>"] {
+            let span = result
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains(html))
+                .unwrap_or_else(|| panic!("expected visible HTML span {html:?}"));
+            assert_eq!(span.style.fg, Some(Color::DarkGray));
+        }
+    }
+
+    #[test]
+    fn footnote_reference_is_visible() {
+        let result = parse_full("see [^note]\n\n[^note]: footnote\n");
+        let text = flatten_text(&result.lines);
+        assert!(text.contains("see [^note]"), "got: {text:?}");
+        let reference = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "[^note]")
+            .expect("expected visible footnote reference");
+        assert_eq!(reference.style.fg, Some(Color::Cyan));
     }
 
     #[test]
