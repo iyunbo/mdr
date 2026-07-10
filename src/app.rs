@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::display::DisplayMap;
 use crate::error::AppError;
 use crate::fs::{self, FileNode};
 use crate::keys::{self, Action, KeyCombo};
@@ -42,7 +43,7 @@ pub enum AppState {
 pub struct App {
     pub running: bool,
     pub state: AppState,
-    pub scroll: u16,
+    pub scroll: usize,
     pub content: Option<String>,
     pub file_name: Option<String>,
     pub base_dir: Option<PathBuf>,
@@ -65,6 +66,8 @@ pub struct App {
     /// click coordinates to (line, col). `None` until a viewing frame has been
     /// rendered.
     pub last_preview_body: Option<Rect>,
+    /// Visual-row mapping produced by the most recently rendered preview.
+    pub display_map: Option<DisplayMap>,
     /// Width in cells of the line-number gutter from the last frame (0 when
     /// line numbers are disabled).
     pub last_gutter_width: u16,
@@ -75,7 +78,7 @@ pub struct App {
     /// Set together by `nav_step` callers (paired with `pending_scroll`). The
     /// next `set_content` applies the scroll and skips appending to history.
     pub suppress_history_push: bool,
-    pub pending_scroll: Option<u16>,
+    pub pending_scroll: Option<usize>,
     /// Cached parse of the current `content`. Cleared by `set_content` and
     /// `invalidate_caches`. Held in `Rc` so callers can keep a snapshot
     /// alive across `&mut self` operations.
@@ -91,7 +94,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub path: PathBuf,
-    pub scroll: u16,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +134,7 @@ impl App {
             pending_g: false,
             selected_link: None,
             last_preview_body: None,
+            display_map: None,
             last_gutter_width: 0,
             history: VecDeque::new(),
             history_pos: None,
@@ -183,7 +187,12 @@ impl App {
         match self.state {
             AppState::Viewing => {
                 let max = self.total_lines().saturating_sub(1);
-                self.scroll = idx.min(max) as u16;
+                let logical_line = idx.min(max);
+                self.scroll = self
+                    .display_map
+                    .as_ref()
+                    .and_then(|map| map.row_for_logical(logical_line, 0))
+                    .unwrap_or(logical_line);
             }
             AppState::Browsing => {
                 self.tree_cursor = idx.min(self.tree_max_index());
@@ -196,8 +205,8 @@ impl App {
     pub fn goto_bottom(&mut self, page_size: usize) {
         match self.state {
             AppState::Viewing => {
-                let total = self.total_lines();
-                self.scroll = total.saturating_sub(page_size) as u16;
+                let total = self.total_display_rows();
+                self.scroll = total.saturating_sub(page_size);
             }
             AppState::Browsing => self.tree_cursor = self.tree_max_index(),
             AppState::Loading => {}
@@ -207,8 +216,8 @@ impl App {
     pub fn half_page_down(&mut self, half_page: usize) {
         match self.state {
             AppState::Viewing => {
-                let max = self.total_lines().saturating_sub(1) as u16;
-                self.scroll = self.scroll.saturating_add(half_page as u16).min(max);
+                let max = self.total_display_rows().saturating_sub(1);
+                self.scroll = self.scroll.saturating_add(half_page).min(max);
             }
             AppState::Browsing => {
                 self.tree_cursor = (self.tree_cursor + half_page).min(self.tree_max_index());
@@ -220,7 +229,7 @@ impl App {
     pub fn half_page_up(&mut self, half_page: usize) {
         match self.state {
             AppState::Viewing => {
-                self.scroll = self.scroll.saturating_sub(half_page as u16);
+                self.scroll = self.scroll.saturating_sub(half_page);
             }
             AppState::Browsing => {
                 self.tree_cursor = self.tree_cursor.saturating_sub(half_page);
@@ -231,6 +240,24 @@ impl App {
 
     fn total_lines(&mut self) -> usize {
         self.parse_current().lines.len()
+    }
+
+    fn total_display_rows(&mut self) -> usize {
+        self.display_map
+            .as_ref()
+            .map(DisplayMap::total_rows)
+            .unwrap_or_else(|| self.parse_current().lines.len())
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll = self.scroll.min(self.total_display_rows().saturating_sub(1));
+    }
+
+    pub fn set_display_map(&mut self, map: DisplayMap, body: Rect) {
+        self.last_preview_body = Some(body);
+        self.last_gutter_width = map.gutter_width();
+        self.display_map = Some(map);
+        self.clamp_scroll();
     }
 
     fn tree_max_index(&self) -> usize {
@@ -406,17 +433,34 @@ impl App {
         }
     }
 
-    fn current_search_index(&self) -> usize {
+    fn current_search_index(&mut self) -> usize {
         match self.state {
-            AppState::Viewing => self.scroll as usize,
+            AppState::Viewing => {
+                let logical_lines = self.parse_current().lines.len();
+                self.display_map
+                    .as_ref()
+                    .and_then(|map| {
+                        (0..logical_lines).rev().find(|&line| {
+                            map.row_for_logical(line, 0)
+                                .is_some_and(|row| row <= self.scroll)
+                        })
+                    })
+                    .unwrap_or_else(|| self.scroll.min(logical_lines.saturating_sub(1)))
+            }
             AppState::Browsing => self.tree_cursor,
             AppState::Loading => 0,
         }
     }
 
-    fn jump_to(&mut self, idx: usize) {
+    fn jump_to(&mut self, idx: usize, char_offset: usize) {
         match self.state {
-            AppState::Viewing => self.scroll = idx as u16,
+            AppState::Viewing => {
+                self.scroll = self
+                    .display_map
+                    .as_ref()
+                    .and_then(|map| map.row_for_logical(idx, char_offset))
+                    .unwrap_or(idx);
+            }
             AppState::Browsing => self.tree_cursor = idx,
             AppState::Loading => {}
         }
@@ -462,8 +506,9 @@ impl App {
         };
 
         for i in order {
-            if lines[i].contains(&q) {
-                self.jump_to(i);
+            if let Some(byte_offset) = lines[i].find(&q) {
+                let char_offset = lines[i][..byte_offset].chars().count();
+                self.jump_to(i, char_offset);
                 return true;
             }
         }
@@ -474,6 +519,7 @@ impl App {
         self.state = AppState::Loading;
         self.content = None;
         self.load_error = None;
+        self.invalidate_parse_cache();
     }
 
     pub fn set_content(
@@ -521,8 +567,7 @@ impl App {
         }
         self.content = Some(content);
         self.invalidate_parse_cache();
-        let max = self.total_lines().saturating_sub(1) as u16;
-        self.scroll = self.scroll.min(max);
+        self.clamp_scroll();
         self.state = AppState::Viewing;
         self.load_error = None;
         true
@@ -576,7 +621,7 @@ impl App {
 
     /// Move the history cursor in `dir`. Returns the target path and the
     /// scroll to restore, or `None` at a boundary.
-    pub fn nav_step(&mut self, dir: NavDir) -> Option<(PathBuf, u16)> {
+    pub fn nav_step(&mut self, dir: NavDir) -> Option<(PathBuf, usize)> {
         let pos = self.history_pos?;
         let new_pos = match dir {
             NavDir::Back if pos == 0 => return None,
@@ -625,11 +670,13 @@ impl App {
 
     fn invalidate_parse_cache(&mut self) {
         self.cached_parse = None;
+        self.display_map = None;
     }
 
     fn invalidate_tree_caches(&mut self) {
         self.tree_index = None;
         self.cached_parse = None;
+        self.display_map = None;
     }
 
     /// Cycle through links in the current view. `step` is +1 (next) or -1 (prev).
@@ -658,12 +705,17 @@ impl App {
         };
         self.selected_link = Some(next);
         self.status_message = None;
-        let line = result.links[next].line as u16;
-        let viewport = viewport.max(1) as u16;
-        if line < self.scroll {
-            self.scroll = line;
-        } else if line >= self.scroll.saturating_add(viewport) {
-            self.scroll = line.saturating_sub(viewport.saturating_sub(1));
+        let link = &result.links[next];
+        let row = self
+            .display_map
+            .as_ref()
+            .and_then(|map| map.row_for_logical(link.line, link.col_start))
+            .unwrap_or(link.line);
+        let viewport = viewport.max(1);
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll.saturating_add(viewport) {
+            self.scroll = row.saturating_sub(viewport.saturating_sub(1));
         }
     }
 
@@ -688,8 +740,11 @@ impl App {
         if local_col < self.last_gutter_width {
             return None;
         }
-        let char_col = (local_col - self.last_gutter_width) as usize;
-        let line_index = (term_row - body.y) as usize + self.scroll as usize;
+        let display_row = (term_row - body.y) as usize + self.scroll;
+        let (line_index, char_col) = match self.display_map.as_ref() {
+            Some(map) => map.logical_at_cell(display_row, local_col)?,
+            None => (display_row, (local_col - self.last_gutter_width) as usize),
+        };
         let result = self.parse_current();
         result
             .links
@@ -840,12 +895,98 @@ fn build_tree_index(node: &FileNode, out: &mut HashMap<String, PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
     use std::fs as stdfs;
 
     fn make_app_with_tree(tree: FileNode) -> App {
         let mut app = App::new(Config::default());
         app.tree = Some(tree);
         app
+    }
+
+    #[test]
+    fn link_click_uses_visual_row_and_cjk_cells() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            None,
+            "熊熊 [target](file.md)".to_string(),
+            Some(PathBuf::from("/tmp")),
+        );
+        let parsed = app.parse_current();
+        let layout =
+            crate::display::DisplayLayout::build(&parsed.lines, 20, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 20, 4));
+        let row = app
+            .display_map
+            .as_ref()
+            .unwrap()
+            .row_for_logical(0, 3)
+            .unwrap();
+        let terminal_row = row.saturating_sub(app.scroll) as u16;
+        assert_eq!(app.link_at_terminal(7, terminal_row), Some(0));
+    }
+
+    #[test]
+    fn link_click_requires_an_occupied_display_cell() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            None,
+            "[\u{301}](file.md)".to_string(),
+            Some(PathBuf::from("/tmp")),
+        );
+        let parsed = app.parse_current();
+        let layout =
+            crate::display::DisplayLayout::build(&parsed.lines, 10, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 10, 2));
+        assert_eq!(app.link_at_terminal(0, 0), None);
+    }
+
+    #[test]
+    fn goto_bottom_uses_wrapped_visual_rows() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "abcdefghij".to_string(), None);
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 4, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 4, 2));
+        app.goto_bottom(2);
+        assert_eq!(app.scroll, 2);
+    }
+
+    #[test]
+    fn search_jumps_to_matching_wrapped_visual_row() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "prefix target".to_string(), None);
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 7, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 7, 2));
+        app.start_search(SearchDirection::Forward);
+        for ch in "target".chars() {
+            app.search_input_push(ch);
+        }
+        app.confirm_search();
+        assert_eq!(app.scroll, 1);
+    }
+
+    #[test]
+    fn link_selection_scrolls_to_wrapped_visual_row() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            None,
+            "prefix [target](file.md)".to_string(),
+            Some(PathBuf::from("/tmp")),
+        );
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 7, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 7, 1));
+        app.cycle_link(1, 1);
+        assert_eq!(app.scroll, 1);
+    }
+
+    #[test]
+    fn scroll_can_exceed_u16_max() {
+        let mut app = App::new(Config::default());
+        app.scroll = 70_000usize;
+        assert_eq!(app.scroll, 70_000usize);
     }
 
     #[test]
@@ -1266,7 +1407,7 @@ mod tests {
         assert_eq!(app.scroll, 2); // 1-indexed → row 2
         app.goto_line(99); // clamps to last
         let total = app.parse_current().lines.len();
-        assert_eq!(app.scroll as usize, total - 1);
+        assert_eq!(app.scroll, total - 1);
         app.goto_line(0); // 0 → line 1
         assert_eq!(app.scroll, 0);
     }
@@ -1277,7 +1418,7 @@ mod tests {
         app.set_content(None, "a\nb\nc\nd\ne\nf".to_string(), None);
         let total = app.parse_current().lines.len();
         app.goto_bottom(2);
-        assert_eq!(app.scroll as usize, total.saturating_sub(2));
+        assert_eq!(app.scroll, total.saturating_sub(2));
     }
 
     #[test]
@@ -1293,7 +1434,7 @@ mod tests {
         app.half_page_up(100); // saturate at top
         assert_eq!(app.scroll, 0);
         app.half_page_down(10_000); // clamp to last
-        let total = app.parse_current().lines.len() as u16;
+        let total = app.parse_current().lines.len();
         assert_eq!(app.scroll, total.saturating_sub(1));
     }
 
@@ -1404,7 +1545,7 @@ mod tests {
                     .contains("third")
             })
             .unwrap();
-        assert_eq!(app.scroll as usize, third_idx);
+        assert_eq!(app.scroll, third_idx);
     }
 
     // --- Line prompt edge ---
@@ -1449,7 +1590,7 @@ mod tests {
         // Link is around row 10. With viewport=3, scroll should jump down so
         // the link is visible.
         let result = app.parse_current();
-        let link_line = result.links[0].line as u16;
+        let link_line = result.links[0].line;
         assert!(app.scroll <= link_line && link_line < app.scroll + 3);
     }
 

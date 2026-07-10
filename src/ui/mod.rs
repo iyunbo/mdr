@@ -89,8 +89,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         app.picker.as_ref(),
         &mut app.image_cache,
     );
-    app.last_preview_body = Some(rendered.body_area);
-    app.last_gutter_width = rendered.gutter_width;
+    app.set_display_map(rendered.map, rendered.body_area);
 }
 
 fn draw_loading(frame: &mut Frame, area: Rect) {
