@@ -1,15 +1,23 @@
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Debug)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<String>,
+}
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
 pub struct Config {
     pub theme: ThemeConfig,
-    #[serde(default)]
     pub ui: UiConfig,
     pub keys: HashMap<String, KeyBinding>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
 pub struct UiConfig {
     #[serde(default = "default_mouse")]
     pub mouse: bool,
@@ -28,6 +36,7 @@ fn default_mouse() -> bool {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(default)]
 pub struct ThemeConfig {
     #[serde(default = "default_h1_color")]
     pub h1_color: String,
@@ -69,6 +78,21 @@ fn default_syntax_theme() -> String {
     "base16-ocean.dark".to_string()
 }
 
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            h1_color: default_h1_color(),
+            heading_color: "cyan".to_string(),
+            code_color: "yellow".to_string(),
+            line_number_color: default_line_number_color(),
+            show_line_numbers: default_show_line_numbers(),
+            image_height: default_image_height(),
+            syntax_highlight: default_syntax_highlight(),
+            syntax_theme: default_syntax_theme(),
+        }
+    }
+}
+
 // Accepts either `quit = "q"` or `down = ["j", "Down"]` in TOML.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(untagged)]
@@ -89,16 +113,7 @@ impl KeyBinding {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            theme: ThemeConfig {
-                h1_color: default_h1_color(),
-                heading_color: "cyan".to_string(),
-                code_color: "yellow".to_string(),
-                line_number_color: default_line_number_color(),
-                show_line_numbers: default_show_line_numbers(),
-                image_height: default_image_height(),
-                syntax_highlight: default_syntax_highlight(),
-                syntax_theme: default_syntax_theme(),
-            },
+            theme: ThemeConfig::default(),
             ui: UiConfig::default(),
             keys: HashMap::from([
                 ("quit".to_string(), KeyBinding::Single("q".to_string())),
@@ -180,18 +195,38 @@ impl Default for Config {
     }
 }
 
-pub fn load() -> Config {
-    let cfg = Config::default();
+pub fn load() -> LoadedConfig {
     let Some(path) = config_path() else {
-        return cfg;
+        return LoadedConfig {
+            config: Config::default(),
+            warnings: Vec::new(),
+        };
     };
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return cfg;
+    load_from_path(&path)
+}
+
+fn load_from_path(path: &Path) -> LoadedConfig {
+    let defaults = Config::default();
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return LoadedConfig {
+            config: defaults,
+            warnings: Vec::new(),
+        };
     };
-    let Ok(user) = toml::from_str::<Config>(&content) else {
-        return cfg;
-    };
-    merge(cfg, user)
+    parse_and_merge(&content, defaults)
+}
+
+fn parse_and_merge(content: &str, defaults: Config) -> LoadedConfig {
+    match toml::from_str::<Config>(content) {
+        Ok(user) => LoadedConfig {
+            config: merge(defaults, user),
+            warnings: Vec::new(),
+        },
+        Err(err) => LoadedConfig {
+            config: defaults,
+            warnings: vec![format!("Config parse error: {err}")],
+        },
+    }
 }
 
 /// Apply user config over defaults: theme and ui are replaced wholesale,
@@ -274,5 +309,51 @@ down = ["j", "Down"]
             cfg.keys.get("down").unwrap().as_slice(),
             &["j".to_string(), "Down".to_string()]
         );
+    }
+
+    #[test]
+    fn ui_only_config_uses_all_other_defaults() {
+        let user: Config = toml::from_str("[ui]\nmouse = false\n").unwrap();
+
+        assert!(!user.ui.mouse);
+        assert_eq!(
+            user.theme.heading_color,
+            Config::default().theme.heading_color
+        );
+        assert!(user.keys.contains_key("quit"));
+    }
+
+    #[test]
+    fn theme_only_config_uses_field_defaults() {
+        let user: Config = toml::from_str("[theme]\nheading_color = 'blue'\n").unwrap();
+
+        assert_eq!(user.theme.heading_color, "blue");
+        assert_eq!(user.theme.code_color, Config::default().theme.code_color);
+    }
+
+    #[test]
+    fn keys_only_config_parses() {
+        let user: Config = toml::from_str("[keys]\nquit = 'Q'\n").unwrap();
+
+        assert_eq!(user.keys["quit"].as_slice(), &["Q".to_string()]);
+    }
+
+    #[test]
+    fn parse_error_returns_defaults_and_a_warning() {
+        let loaded = parse_and_merge("[ui\nmouse = false", Config::default());
+
+        assert!(loaded.config.ui.mouse);
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].contains("Config parse error"));
+    }
+
+    #[test]
+    fn missing_config_returns_defaults_without_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = load_from_path(&dir.path().join("missing.toml"));
+
+        assert!(loaded.config.ui.mouse);
+        assert!(loaded.config.keys.contains_key("quit"));
+        assert!(loaded.warnings.is_empty());
     }
 }

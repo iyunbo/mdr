@@ -47,8 +47,13 @@ enum LoadIntent {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let cfg = config::load();
-    let mut app = App::new(cfg);
+    let loaded = config::load();
+    for warning in &loaded.warnings {
+        eprintln!("{warning}");
+    }
+    let first_warning = loaded.warnings.first().cloned();
+    let mut app = App::new(loaded.config);
+    app.status_message = first_warning;
 
     let startup_file = match cli.path {
         Some(ref path) if path.is_file() => Some(path.clone()),
