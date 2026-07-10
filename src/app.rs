@@ -626,7 +626,9 @@ impl App {
         self.content = Some(content);
         self.invalidate_parse_cache();
         self.clamp_scroll();
-        self.state = AppState::Viewing;
+        if self.pending_load.is_none() {
+            self.state = AppState::Viewing;
+        }
         self.load_error = None;
         true
     }
@@ -1801,6 +1803,57 @@ mod tests {
     }
 
     // --- reload_content ---
+
+    #[test]
+    fn reload_during_pending_open_preserves_loading_and_rollback() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("/n/A.md");
+        app.set_content(
+            Some(path.clone()),
+            "A".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        let cached = app.parse_current();
+
+        app.begin_open_load();
+        assert!(app.reload_content(path, "A refreshed".to_string()));
+
+        assert_eq!(app.state, AppState::Loading);
+        assert_eq!(app.content.as_deref(), Some("A refreshed"));
+        let refreshed = app.parse_current();
+        assert!(!Rc::ptr_eq(&cached, &refreshed));
+
+        app.set_error("missing".to_string());
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.content.as_deref(), Some("A refreshed"));
+        assert_eq!(app.current_path(), Some(&PathBuf::from("/n/A.md")));
+    }
+
+    #[test]
+    fn reload_during_pending_history_preserves_loading_and_commit() {
+        let mut app = app_with_history(&["A", "B"]);
+        let current_path = app.current_path().unwrap().clone();
+        let cached = app.parse_current();
+        let (target_pos, target_path, target_scroll) = app.history_target(NavDir::Back).unwrap();
+
+        app.begin_history_load(target_pos, target_scroll);
+        assert!(app.reload_content(current_path, "B refreshed".to_string()));
+
+        assert_eq!(app.state, AppState::Loading);
+        assert_eq!(app.content.as_deref(), Some("B refreshed"));
+        let refreshed = app.parse_current();
+        assert!(!Rc::ptr_eq(&cached, &refreshed));
+
+        app.set_content(
+            Some(target_path),
+            "A reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.history_pos, Some(0));
+        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.content.as_deref(), Some("A reloaded"));
+    }
 
     #[test]
     fn test_reload_content_replaces_in_place() {
