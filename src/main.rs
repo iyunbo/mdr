@@ -50,21 +50,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load();
     let mut app = App::new(cfg);
 
-    match cli.path {
-        Some(ref path) if path.is_file() => match fs::read_file(path.to_str().unwrap_or("")) {
-            Ok(content) => {
-                let base_dir = path.parent().map(|p| p.to_path_buf());
-                app.set_content(Some(path.clone()), content, base_dir);
-            }
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                return Ok(());
-            }
-        },
+    let startup_file = match cli.path {
+        Some(ref path) if path.is_file() => Some(path.clone()),
         Some(ref path) if path.is_dir() => match fs::walk_dir(path) {
             Ok(tree) => {
                 app.tree = Some(tree);
                 app.state = AppState::Browsing;
+                None
             }
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -81,8 +73,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.tree = Some(tree);
             }
             app.state = AppState::Browsing;
+            None
         }
-    }
+    };
 
     let (tx, rx) = mpsc::channel::<LoadMsg>();
     let mut file_watcher = watcher::FileWatcher::new(tx.clone()).ok();
@@ -91,6 +84,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut terminal = ratatui::init();
     app.picker = ratatui_image::picker::Picker::from_query_stdio().ok();
+    if let Some(path) = startup_file {
+        start_direct_file_load(&mut app, &tx, path);
+    }
     let mouse_enabled = app.config.ui.mouse;
     if mouse_enabled {
         let _ = execute!(stdout(), EnableMouseCapture);
@@ -421,6 +417,10 @@ fn spawn_load_path(app: &mut App, tx: &mpsc::Sender<LoadMsg>, path: PathBuf, int
     });
 }
 
+fn start_direct_file_load(app: &mut App, tx: &mpsc::Sender<LoadMsg>, path: PathBuf) {
+    spawn_load_path(app, tx, path, LoadIntent::Open);
+}
+
 fn spawn_load(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
     let Some(node) = app.selected_node().cloned() else {
         return;
@@ -437,6 +437,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use std::fs as stdfs;
+    use std::path::Path;
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
@@ -508,5 +509,33 @@ mod tests {
 
         assert_eq!(app.tree_cursor, 2);
         assert_eq!(app.count_buffer, "");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_file_startup_begins_transactional_async_open() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        stdfs::write(file.path(), "# startup").unwrap();
+        let path = file.path().to_path_buf();
+        let mut app = App::new(Config::default());
+        let (tx, rx) = mpsc::channel();
+
+        start_direct_file_load(&mut app, &tx, path.clone());
+
+        assert_eq!(app.state, AppState::Loading);
+        let msg = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let LoadMsg::Content {
+            path: loaded_path,
+            content,
+        } = msg
+        else {
+            panic!("expected startup content");
+        };
+        assert_eq!(loaded_path, path);
+        assert_eq!(content, "# startup");
+
+        let base_dir = loaded_path.parent().map(Path::to_path_buf);
+        app.set_content(Some(loaded_path), content, base_dir);
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.history.len(), 1);
     }
 }
