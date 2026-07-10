@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod display;
 mod error;
 mod fs;
 mod keys;
