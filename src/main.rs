@@ -35,6 +35,15 @@ pub enum LoadMsg {
     Error(String),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum LoadIntent {
+    Open,
+    History {
+        target_pos: usize,
+        target_scroll: usize,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -309,11 +318,17 @@ fn dispatch(
 }
 
 fn nav_step(app: &mut App, tx: &mpsc::Sender<LoadMsg>, dir: NavDir) {
-    match app.nav_step(dir) {
-        Some((path, scroll)) => {
-            app.suppress_history_push = true;
-            app.pending_scroll = Some(scroll);
-            spawn_load_path(app, tx, path);
+    match app.history_target(dir) {
+        Some((target_pos, path, target_scroll)) => {
+            spawn_load_path(
+                app,
+                tx,
+                path,
+                LoadIntent::History {
+                    target_pos,
+                    target_scroll,
+                },
+            );
         }
         None => {
             let msg = match dir {
@@ -360,7 +375,7 @@ fn activate_link(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
             }
             // Existence is verified by the async read; failure surfaces via
             // LoadMsg::Error → status bar.
-            spawn_load_path(app, tx, path);
+            spawn_load_path(app, tx, path, LoadIntent::Open);
         }
         LinkTarget::Url(url) => match open_url(&url) {
             Ok(()) => app.status_message = Some(format!("Opening: {}", url)),
@@ -384,10 +399,16 @@ fn open_url(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-fn spawn_load_path(app: &mut App, tx: &mpsc::Sender<LoadMsg>, path: PathBuf) {
+fn spawn_load_path(app: &mut App, tx: &mpsc::Sender<LoadMsg>, path: PathBuf, intent: LoadIntent) {
     let tx = tx.clone();
     let path_for_msg = path.clone();
-    app.set_loading();
+    match intent {
+        LoadIntent::Open => app.begin_open_load(),
+        LoadIntent::History {
+            target_pos,
+            target_scroll,
+        } => app.begin_history_load(target_pos, target_scroll),
+    }
     tokio::spawn(async move {
         let msg = match fs::read_file_async(path).await {
             Ok(content) => LoadMsg::Content {
@@ -408,7 +429,7 @@ fn spawn_load(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
         return;
     };
     let path = path.clone();
-    spawn_load_path(app, tx, path);
+    spawn_load_path(app, tx, path, LoadIntent::Open);
 }
 
 #[cfg(test)]

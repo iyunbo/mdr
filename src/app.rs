@@ -67,6 +67,18 @@ pub enum AppState {
     Loading,
 }
 
+#[derive(Debug, Clone)]
+enum PendingLoad {
+    Open {
+        previous_state: AppState,
+    },
+    History {
+        previous_state: AppState,
+        target_pos: usize,
+        target_scroll: usize,
+    },
+}
+
 pub struct App {
     pub running: bool,
     pub state: AppState,
@@ -102,10 +114,7 @@ pub struct App {
     /// file currently visible; capped at HISTORY_CAP entries (oldest dropped).
     pub history: VecDeque<HistoryEntry>,
     pub history_pos: Option<usize>,
-    /// Set together by `nav_step` callers (paired with `pending_scroll`). The
-    /// next `set_content` applies the scroll and skips appending to history.
-    pub suppress_history_push: bool,
-    pub pending_scroll: Option<usize>,
+    pending_load: Option<PendingLoad>,
     /// Cached parse of the current `content`. Cleared by `set_content` and
     /// `invalidate_caches`. Held in `Rc` so callers can keep a snapshot
     /// alive across `&mut self` operations.
@@ -165,8 +174,7 @@ impl App {
             last_gutter_width: 0,
             history: VecDeque::new(),
             history_pos: None,
-            suppress_history_push: false,
-            pending_scroll: None,
+            pending_load: None,
             cached_parse: None,
             tree_index: None,
             render_cfg,
@@ -544,11 +552,22 @@ impl App {
         false
     }
 
-    pub fn set_loading(&mut self) {
+    pub fn begin_open_load(&mut self) {
+        self.pending_load = Some(PendingLoad::Open {
+            previous_state: self.state,
+        });
         self.state = AppState::Loading;
-        self.content = None;
         self.load_error = None;
-        self.invalidate_parse_cache();
+    }
+
+    pub fn begin_history_load(&mut self, target_pos: usize, target_scroll: usize) {
+        self.pending_load = Some(PendingLoad::History {
+            previous_state: self.state,
+            target_pos,
+            target_scroll,
+        });
+        self.state = AppState::Loading;
+        self.load_error = None;
     }
 
     pub fn set_content(
@@ -557,7 +576,9 @@ impl App {
         content: String,
         base_dir: Option<PathBuf>,
     ) {
-        if !self.suppress_history_push {
+        let pending_load = self.pending_load.take();
+        let is_history_load = matches!(pending_load, Some(PendingLoad::History { .. }));
+        if !is_history_load {
             self.save_scroll_to_history();
         }
         let derived_name = path
@@ -569,19 +590,27 @@ impl App {
         self.content = Some(content);
         self.file_name = Some(derived_name);
         self.base_dir = base_dir;
-        self.scroll = self.pending_scroll.take().unwrap_or(0);
+        self.scroll = match pending_load {
+            Some(PendingLoad::History {
+                target_pos,
+                target_scroll,
+                ..
+            }) => {
+                self.history_pos = Some(target_pos);
+                target_scroll
+            }
+            _ => 0,
+        };
         self.state = AppState::Viewing;
         // Note: image_cache is NOT cleared — keep decoded images so Back/Forward
         // through history doesn't redecode. Capacity is bounded inside the
         // renderer (see preview::render_images).
         self.selected_link = None;
         self.invalidate_parse_cache();
-        if let Some(p) = path {
-            if self.suppress_history_push {
-                self.suppress_history_push = false;
-            } else {
-                self.push_history(p);
-            }
+        if let Some(p) = path
+            && !is_history_load
+        {
+            self.push_history(p);
         }
     }
 
@@ -648,20 +677,18 @@ impl App {
         }
     }
 
-    /// Move the history cursor in `dir`. Returns the target path and the
-    /// scroll to restore, or `None` at a boundary.
-    pub fn nav_step(&mut self, dir: NavDir) -> Option<(PathBuf, usize)> {
-        let pos = self.history_pos?;
-        let new_pos = match dir {
-            NavDir::Back if pos == 0 => return None,
-            NavDir::Back => pos - 1,
-            NavDir::Forward if pos + 1 >= self.history.len() => return None,
-            NavDir::Forward => pos + 1,
-        };
+    /// Return the history target in `dir` without moving the cursor. The
+    /// current scroll is saved before the asynchronous load begins.
+    pub fn history_target(&mut self, dir: NavDir) -> Option<(usize, PathBuf, usize)> {
         self.save_scroll_to_history();
-        self.history_pos = Some(new_pos);
-        let entry = self.history.get(new_pos)?;
-        Some((entry.path.clone(), entry.scroll))
+        let pos = self.history_pos?;
+        let target = match dir {
+            NavDir::Back => pos.checked_sub(1)?,
+            NavDir::Forward if pos + 1 < self.history.len() => pos + 1,
+            NavDir::Forward => return None,
+        };
+        let entry = self.history.get(target)?;
+        Some((target, entry.path.clone(), entry.scroll))
     }
 
     /// Parse the current content (with wiki-link preprocessing) and cache the
@@ -782,8 +809,15 @@ impl App {
     }
 
     pub fn set_error(&mut self, err: String) {
+        if let Some(pending_load) = self.pending_load.take() {
+            self.state = match pending_load {
+                PendingLoad::Open { previous_state }
+                | PendingLoad::History { previous_state, .. } => previous_state,
+            };
+        } else {
+            self.state = AppState::Browsing;
+        }
         self.load_error = Some(err);
-        self.state = AppState::Browsing;
     }
 
     pub fn selected_node(&self) -> Option<&FileNode> {
@@ -931,6 +965,55 @@ mod tests {
         let mut app = App::new(Config::default());
         app.tree = Some(tree);
         app
+    }
+
+    fn app_with_history(names: &[&str]) -> App {
+        let mut app = App::new(Config::default());
+        for name in names {
+            app.set_content(
+                Some(PathBuf::from(format!("/n/{name}.md"))),
+                (*name).to_string(),
+                Some(PathBuf::from("/n")),
+            );
+        }
+        app
+    }
+
+    #[test]
+    fn failed_open_restores_standalone_document() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            Some(PathBuf::from("/n/A.md")),
+            "A".into(),
+            Some(PathBuf::from("/n")),
+        );
+        app.begin_open_load();
+        app.set_error("missing".into());
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.content.as_deref(), Some("A"));
+        assert_eq!(app.current_path(), Some(&PathBuf::from("/n/A.md")));
+    }
+
+    #[test]
+    fn failed_history_load_does_not_move_history_cursor() {
+        let mut app = app_with_history(&["A", "B"]);
+        let (pos, _, scroll) = app.history_target(NavDir::Back).unwrap();
+        app.begin_history_load(pos, scroll);
+        app.set_error("missing".into());
+        assert_eq!(app.history_pos, Some(1));
+        assert_eq!(app.content.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn successful_history_load_commits_without_appending() {
+        let mut app = app_with_history(&["A", "B"]);
+        app.history[0].scroll = 7;
+        let (pos, path, scroll) = app.history_target(NavDir::Back).unwrap();
+        app.begin_history_load(pos, scroll);
+        app.set_content(Some(path), "A reloaded".into(), Some(PathBuf::from("/n")));
+        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.history_pos, Some(0));
+        assert_eq!(app.scroll, 7);
     }
 
     #[test]
@@ -1285,23 +1368,47 @@ mod tests {
         assert_eq!(app.history.len(), 3);
         assert_eq!(app.history_pos, Some(2));
 
-        let target = app.nav_step(NavDir::Back).expect("expected back target");
-        assert_eq!(target.0, PathBuf::from("/n/B.md"));
-        assert_eq!(target.1, 10);
-        assert_eq!(app.history_pos, Some(1));
+        let target = app
+            .history_target(NavDir::Back)
+            .expect("expected back target");
+        assert_eq!(target.0, 1);
+        assert_eq!(target.1, PathBuf::from("/n/B.md"));
+        assert_eq!(target.2, 10);
+        assert_eq!(app.history_pos, Some(2));
         assert_eq!(app.history[2].scroll, app.scroll);
-
-        let target = app.nav_step(NavDir::Back).expect("expected back target");
-        assert_eq!(target.0, PathBuf::from("/n/A.md"));
-        assert_eq!(target.1, 5);
-        assert_eq!(app.history_pos, Some(0));
-
-        assert!(app.nav_step(NavDir::Back).is_none());
+        app.begin_history_load(target.0, target.2);
+        app.set_content(
+            Some(target.1),
+            "content B reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        assert_eq!(app.history_pos, Some(1));
 
         let target = app
-            .nav_step(NavDir::Forward)
+            .history_target(NavDir::Back)
+            .expect("expected back target");
+        assert_eq!(target.1, PathBuf::from("/n/A.md"));
+        assert_eq!(target.2, 5);
+        app.begin_history_load(target.0, target.2);
+        app.set_content(
+            Some(target.1),
+            "content A reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        assert_eq!(app.history_pos, Some(0));
+
+        assert!(app.history_target(NavDir::Back).is_none());
+
+        let target = app
+            .history_target(NavDir::Forward)
             .expect("expected forward target");
-        assert_eq!(target.0, PathBuf::from("/n/B.md"));
+        assert_eq!(target.1, PathBuf::from("/n/B.md"));
+        app.begin_history_load(target.0, target.2);
+        app.set_content(
+            Some(target.1),
+            "content B reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
         assert_eq!(app.history_pos, Some(1));
     }
 
@@ -1315,9 +1422,17 @@ mod tests {
                 Some(PathBuf::from("/n")),
             );
         }
-        app.nav_step(NavDir::Back);
-        app.nav_step(NavDir::Back);
+        for _ in 0..2 {
+            let (target_pos, path, target_scroll) = app.history_target(NavDir::Back).unwrap();
+            app.begin_history_load(target_pos, target_scroll);
+            app.set_content(
+                Some(path),
+                "reloaded".to_string(),
+                Some(PathBuf::from("/n")),
+            );
+        }
         assert_eq!(app.history_pos, Some(0));
+        app.begin_open_load();
         app.set_content(
             Some(PathBuf::from("/n/D.md")),
             "D".to_string(),
@@ -1326,27 +1441,6 @@ mod tests {
         assert_eq!(app.history.len(), 2);
         assert_eq!(app.history[1].path, PathBuf::from("/n/D.md"));
         assert_eq!(app.history_pos, Some(1));
-    }
-
-    #[test]
-    fn test_history_skip_when_suppressed() {
-        let mut app = App::new(Config::default());
-        app.set_content(
-            Some(PathBuf::from("/n/A.md")),
-            "A".to_string(),
-            Some(PathBuf::from("/n")),
-        );
-        app.suppress_history_push = true;
-        app.pending_scroll = Some(7);
-        app.set_content(
-            Some(PathBuf::from("/n/A.md")),
-            "A again".to_string(),
-            Some(PathBuf::from("/n")),
-        );
-        assert_eq!(app.history.len(), 1);
-        assert_eq!(app.scroll, 7);
-        assert!(app.pending_scroll.is_none());
-        assert!(!app.suppress_history_push);
     }
 
     #[test]
@@ -1485,7 +1579,7 @@ mod tests {
     #[test]
     fn test_jumps_in_loading_state_are_noops() {
         let mut app = App::new(Config::default());
-        app.set_loading();
+        app.begin_open_load();
         app.scroll = 7;
         app.tree_cursor = 3;
         app.goto_line(1);
@@ -1638,7 +1732,7 @@ mod tests {
         assert!(app.scroll <= link_line && link_line < app.scroll + 3);
     }
 
-    // --- current_link / selected_node / set_error / set_loading ---
+    // --- current_link / selected_node / transactional loading ---
 
     #[test]
     fn test_current_link_returns_selected() {
@@ -1696,13 +1790,13 @@ mod tests {
     }
 
     #[test]
-    fn test_set_loading_clears_content() {
+    fn test_begin_open_load_preserves_content() {
         let mut app = App::new(Config::default());
         app.set_content(None, "x".to_string(), None);
         app.load_error = Some("prev".to_string());
-        app.set_loading();
+        app.begin_open_load();
         assert_eq!(app.state, AppState::Loading);
-        assert!(app.content.is_none());
+        assert_eq!(app.content.as_deref(), Some("x"));
         assert!(app.load_error.is_none());
     }
 
