@@ -23,7 +23,10 @@ pub fn rewrite(
     let mut out = String::with_capacity(content.len());
     let mut in_fence: Option<(u8, usize)> = None;
     let mut inline_ticks: Option<usize> = None;
+    let mut source_offset = 0;
     for line in content.split_inclusive('\n') {
+        let remaining = &content[source_offset..];
+        source_offset += line.len();
         let trimmed = line.trim_start();
         let delimiter = fence_delimiter(trimmed);
         if inline_ticks.is_none()
@@ -44,7 +47,14 @@ pub fn rewrite(
             out.push_str(line);
             continue;
         }
-        rewrite_line(line, tree_index, base_dir, &mut inline_ticks, &mut out);
+        rewrite_line(
+            line,
+            remaining,
+            tree_index,
+            base_dir,
+            &mut inline_ticks,
+            &mut out,
+        );
     }
     out
 }
@@ -60,6 +70,7 @@ fn fence_delimiter(line: &str) -> Option<(u8, usize)> {
 
 fn rewrite_line(
     line: &str,
+    remaining: &str,
     tree_index: Option<&HashMap<String, PathBuf>>,
     base_dir: Option<&Path>,
     inline_ticks: &mut Option<usize>,
@@ -72,7 +83,10 @@ fn rewrite_line(
         if c == b'`' {
             let run_len = bytes[i..].iter().take_while(|byte| **byte == b'`').count();
             match *inline_ticks {
-                None => *inline_ticks = Some(run_len),
+                None if has_inline_closer(&remaining[i + run_len..], run_len) => {
+                    *inline_ticks = Some(run_len);
+                }
+                None => {}
                 Some(opening_len) if opening_len == run_len => *inline_ticks = None,
                 Some(_) => {}
             }
@@ -100,6 +114,62 @@ fn rewrite_line(
         out.push_str(&line[i..next]);
         i = next;
     }
+}
+
+fn has_inline_closer(after_open: &str, opening_len: usize) -> bool {
+    let mut at_line_start = false;
+    let mut consumed = 0;
+    for segment in after_open.split_inclusive('\n') {
+        if at_line_start {
+            // Inline code cannot cross a paragraph break. A fence-like run is
+            // a hard boundary only when it has a matching block-fence close;
+            // this keeps an unpaired mismatched run literal inside an otherwise
+            // valid multiline code span without looking through real fences.
+            if segment.trim_matches(['\r', '\n']).trim().is_empty() {
+                return false;
+            }
+
+            if let Some(opening_fence) = fence_delimiter(segment.trim_start())
+                && has_matching_fence(&after_open[consumed + segment.len()..], opening_fence)
+            {
+                return false;
+            }
+        }
+
+        if contains_backtick_run(segment, opening_len) {
+            return true;
+        }
+        consumed += segment.len();
+        at_line_start = segment.ends_with('\n');
+    }
+    false
+}
+
+fn contains_backtick_run(source: &str, expected_len: usize) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let run_len = bytes[i..].iter().take_while(|byte| **byte == b'`').count();
+        if run_len == expected_len {
+            return true;
+        }
+        i += run_len;
+    }
+    false
+}
+
+fn has_matching_fence(after_open: &str, (opening_marker, opening_len): (u8, usize)) -> bool {
+    after_open.split_inclusive('\n').any(|line| {
+        let trimmed = line.trim_start();
+        let Some((marker, run_len)) = fence_delimiter(trimmed) else {
+            return false;
+        };
+        marker == opening_marker && run_len >= opening_len && trimmed[run_len..].trim().is_empty()
+    })
 }
 
 /// Try to parse a wiki-link body that follows `[[`. Returns `(inner_len, replacement)`
@@ -274,6 +344,41 @@ mod tests {
         assert_eq!(
             out,
             "``code\n[[Hidden]]\ncontinued`` and [Shown](/d/Shown.md)"
+        );
+    }
+
+    #[test]
+    fn unmatched_single_backtick_does_not_hide_following_wikilinks() {
+        let out = rewrite("`unmatched\n[[Shown]]\n", None, Some(Path::new("/d")));
+        assert_eq!(out, "`unmatched\n[Shown](/d/Shown.md)\n");
+    }
+
+    #[test]
+    fn unmatched_double_backtick_does_not_hide_following_wikilinks() {
+        let out = rewrite("``unmatched\n[[Shown]]\n", None, Some(Path::new("/d")));
+        assert_eq!(out, "``unmatched\n[Shown](/d/Shown.md)\n");
+    }
+
+    #[test]
+    fn inline_closer_lookahead_stops_at_a_blank_paragraph_boundary() {
+        let out = rewrite(
+            "`unmatched\n[[First]]\n\nlater` and [[Second]]\n",
+            None,
+            Some(Path::new("/d")),
+        );
+        assert_eq!(
+            out,
+            "`unmatched\n[First](/d/First.md)\n\nlater` and [Second](/d/Second.md)\n"
+        );
+    }
+
+    #[test]
+    fn unmatched_inline_run_does_not_steal_a_later_fenced_block() {
+        let md = "`unmatched\n[[Shown]]\n```text\n[[Hidden]]\n```\n[[After]]\n";
+        let out = rewrite(md, None, Some(Path::new("/d")));
+        assert_eq!(
+            out,
+            "`unmatched\n[Shown](/d/Shown.md)\n```text\n[[Hidden]]\n```\n[After](/d/After.md)\n"
         );
     }
 
