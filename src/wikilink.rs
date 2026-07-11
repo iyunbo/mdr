@@ -21,21 +21,39 @@ pub fn rewrite(
     base_dir: Option<&Path>,
 ) -> String {
     let mut out = String::with_capacity(content.len());
-    let mut in_fence = false;
+    let mut in_fence: Option<(u8, usize)> = None;
     for line in content.split_inclusive('\n') {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        let delimiter = fence_delimiter(trimmed);
+        if in_fence.is_none()
+            && let Some(opening) = delimiter
+        {
+            in_fence = Some(opening);
             out.push_str(line);
             continue;
         }
-        if in_fence {
+        if let Some((opening_marker, opening_len)) = in_fence {
+            if let Some((marker, run_len)) = delimiter
+                && marker == opening_marker
+                && run_len >= opening_len
+            {
+                in_fence = None;
+            }
             out.push_str(line);
             continue;
         }
         rewrite_line(line, tree_index, base_dir, &mut out);
     }
     out
+}
+
+fn fence_delimiter(line: &str) -> Option<(u8, usize)> {
+    let marker = *line.as_bytes().first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let run_len = line.bytes().take_while(|byte| *byte == marker).count();
+    (run_len >= 3).then_some((marker, run_len))
 }
 
 fn rewrite_line(
@@ -46,16 +64,21 @@ fn rewrite_line(
 ) {
     let bytes = line.as_bytes();
     let mut i = 0;
-    let mut in_inline = false;
+    let mut inline_ticks: Option<usize> = None;
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'`' {
-            in_inline = !in_inline;
-            out.push('`');
-            i += 1;
+            let run_len = bytes[i..].iter().take_while(|byte| **byte == b'`').count();
+            match inline_ticks {
+                None => inline_ticks = Some(run_len),
+                Some(opening_len) if opening_len == run_len => inline_ticks = None,
+                Some(_) => {}
+            }
+            out.push_str(&line[i..i + run_len]);
+            i += run_len;
             continue;
         }
-        if !in_inline
+        if inline_ticks.is_none()
             && c == b'['
             && bytes.get(i + 1) == Some(&b'[')
             && let Some((inner_len, replacement)) =
@@ -196,12 +219,52 @@ mod tests {
     }
 
     #[test]
+    fn multi_backtick_inline_code_protects_wikilinks() {
+        let out = rewrite(
+            "``code ` [[Hidden]]`` and [[Shown]]",
+            None,
+            Some(Path::new("/d")),
+        );
+        assert!(out.contains("``code ` [[Hidden]]``"));
+        assert!(out.contains("[Shown](/d/Shown.md)"));
+    }
+
+    #[test]
+    fn inline_code_closes_only_with_an_equal_backtick_run() {
+        let out = rewrite(
+            "``code ``` [[StillHidden]]`` and [[Shown]]",
+            None,
+            Some(Path::new("/d")),
+        );
+        assert!(out.contains("``code ``` [[StillHidden]]``"));
+        assert!(out.contains("[Shown](/d/Shown.md)"));
+    }
+
+    #[test]
     fn skips_inside_fenced_code_block() {
         let md = "before [[A]]\n```\nverbatim [[B]] kept\n```\nafter [[C]]\n";
         let out = rewrite(md, None, Some(Path::new("/d")));
         assert!(out.contains("[A](/d/A.md)"));
         assert!(out.contains("verbatim [[B]] kept"));
         assert!(out.contains("[C](/d/C.md)"));
+    }
+
+    #[test]
+    fn mismatched_fence_marker_does_not_close_block() {
+        let md = "````md\n[[Hidden]]\n~~~\n[[StillHidden]]\n```\n[[AlsoHidden]]\n````\n[[Shown]]\n";
+        let out = rewrite(md, None, Some(Path::new("/d")));
+        assert!(out.contains("[[Hidden]]"));
+        assert!(out.contains("[[StillHidden]]"));
+        assert!(out.contains("[[AlsoHidden]]"));
+        assert!(out.contains("[Shown](/d/Shown.md)"));
+    }
+
+    #[test]
+    fn longer_matching_fence_run_closes_block() {
+        let md = "```md\n[[Hidden]]\n````\n[[Shown]]\n";
+        let out = rewrite(md, None, Some(Path::new("/d")));
+        assert!(out.contains("[[Hidden]]"));
+        assert!(out.contains("[Shown](/d/Shown.md)"));
     }
 
     #[test]

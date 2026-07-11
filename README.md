@@ -59,8 +59,9 @@ highlighted link. A left mouse click on a link opens it directly. To copy text, 
 (`file.md#section`) strip to the file path. URLs are launched via the system
 browser (`open` on macOS, `xdg-open` on Linux). Obsidian wiki-links resolve
 by searching the loaded file tree for a matching `.md` filename
-(case-insensitive); when no tree is loaded, they fall back to a path
-relative to the current file.
+(case-insensitive). Because the tree is loaded lazily, nested WikiLinks become
+vault-wide only after their directories have been loaded or expanded. When no
+tree is loaded, they fall back to a path relative to the current file.
 
 ## Config
 

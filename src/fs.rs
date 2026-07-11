@@ -6,10 +6,9 @@ pub fn read_file(path: &Path) -> Result<String, AppError> {
 }
 
 pub fn is_markdown_path(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("md") | Some("markdown")
-    )
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
 pub async fn read_file_async(path: PathBuf) -> Result<String, AppError> {
@@ -150,6 +149,18 @@ mod tests {
     fn test_read_file_missing_returns_error() {
         let result = read_file(Path::new("/tmp/this_file_does_not_exist_mdr.md"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn markdown_extensions_are_case_insensitive() {
+        assert!(is_markdown_path(Path::new("README.MD")));
+        assert!(is_markdown_path(Path::new("note.MarkDown")));
+    }
+
+    #[test]
+    fn unrelated_markdown_like_extensions_are_rejected() {
+        assert!(!is_markdown_path(Path::new("note.mkd")));
+        assert!(!is_markdown_path(Path::new("note.mdown")));
     }
 
     #[cfg(unix)]
