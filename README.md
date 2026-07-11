@@ -79,9 +79,9 @@ tree is loaded, they fall back to a path relative to the current file.
 `~/.config/mdr/config.toml` — every field is optional, and omitted values keep
 their defaults. Malformed TOML and unknown or invalid actions, keys, colors, or
 syntax themes produce warnings. The first warning appears in the status line;
-all warnings are printed to stderr. Duplicate normalized keys also warn; the
-first action in mdr's fixed action order keeps the key, so ownership is
-deterministic.
+all warnings are printed to stderr. When different actions normalize to the
+same key, mdr warns and the first action in its fixed action order keeps
+ownership.
 
 ```toml
 [theme]
