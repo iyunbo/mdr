@@ -22,10 +22,12 @@ pub fn rewrite(
 ) -> String {
     let mut out = String::with_capacity(content.len());
     let mut in_fence: Option<(u8, usize)> = None;
+    let mut inline_ticks: Option<usize> = None;
     for line in content.split_inclusive('\n') {
         let trimmed = line.trim_start();
         let delimiter = fence_delimiter(trimmed);
-        if in_fence.is_none()
+        if inline_ticks.is_none()
+            && in_fence.is_none()
             && let Some(opening) = delimiter
         {
             in_fence = Some(opening);
@@ -42,7 +44,7 @@ pub fn rewrite(
             out.push_str(line);
             continue;
         }
-        rewrite_line(line, tree_index, base_dir, &mut out);
+        rewrite_line(line, tree_index, base_dir, &mut inline_ticks, &mut out);
     }
     out
 }
@@ -60,18 +62,18 @@ fn rewrite_line(
     line: &str,
     tree_index: Option<&HashMap<String, PathBuf>>,
     base_dir: Option<&Path>,
+    inline_ticks: &mut Option<usize>,
     out: &mut String,
 ) {
     let bytes = line.as_bytes();
     let mut i = 0;
-    let mut inline_ticks: Option<usize> = None;
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'`' {
             let run_len = bytes[i..].iter().take_while(|byte| **byte == b'`').count();
-            match inline_ticks {
-                None => inline_ticks = Some(run_len),
-                Some(opening_len) if opening_len == run_len => inline_ticks = None,
+            match *inline_ticks {
+                None => *inline_ticks = Some(run_len),
+                Some(opening_len) if opening_len == run_len => *inline_ticks = None,
                 Some(_) => {}
             }
             out.push_str(&line[i..i + run_len]);
@@ -124,9 +126,7 @@ fn parse_wikilink(
         Some((f, a)) => (f.trim(), Some(a.trim())),
         None => (target_part, None),
     };
-    let file_stem = file_part
-        .trim_end_matches(".md")
-        .trim_end_matches(".markdown");
+    let file_stem = strip_markdown_extension(file_part);
     if file_stem.is_empty() {
         return None;
     }
@@ -151,6 +151,17 @@ fn parse_wikilink(
     let escaped_display = escape_link_text(&display);
     let escaped_target = escape_link_target(&target_for_link);
     Some((close, format!("[{}]({})", escaped_display, escaped_target)))
+}
+
+fn strip_markdown_extension(path: &str) -> &str {
+    [".markdown", ".md"]
+        .into_iter()
+        .find_map(|extension| {
+            path.get(path.len().checked_sub(extension.len())?..)
+                .filter(|suffix| suffix.eq_ignore_ascii_case(extension))
+                .map(|_| &path[..path.len() - extension.len()])
+        })
+        .unwrap_or(path)
 }
 
 fn escape_link_text(s: &str) -> String {
@@ -241,6 +252,45 @@ mod tests {
     }
 
     #[test]
+    fn multiline_single_backtick_code_protects_wikilinks() {
+        let out = rewrite(
+            "`code\n[[Hidden]]\ncontinued` and [[Shown]]",
+            None,
+            Some(Path::new("/d")),
+        );
+        assert_eq!(
+            out,
+            "`code\n[[Hidden]]\ncontinued` and [Shown](/d/Shown.md)"
+        );
+    }
+
+    #[test]
+    fn multiline_double_backtick_code_protects_wikilinks() {
+        let out = rewrite(
+            "``code\n[[Hidden]]\ncontinued`` and [[Shown]]",
+            None,
+            Some(Path::new("/d")),
+        );
+        assert_eq!(
+            out,
+            "``code\n[[Hidden]]\ncontinued`` and [Shown](/d/Shown.md)"
+        );
+    }
+
+    #[test]
+    fn fence_like_mismatched_run_does_not_steal_multiline_inline_code() {
+        let out = rewrite(
+            "``code\n```\n[[Hidden]]\ncontinued`` and [[Shown]]",
+            None,
+            Some(Path::new("/d")),
+        );
+        assert_eq!(
+            out,
+            "``code\n```\n[[Hidden]]\ncontinued`` and [Shown](/d/Shown.md)"
+        );
+    }
+
+    #[test]
     fn skips_inside_fenced_code_block() {
         let md = "before [[A]]\n```\nverbatim [[B]] kept\n```\nafter [[C]]\n";
         let out = rewrite(md, None, Some(Path::new("/d")));
@@ -298,5 +348,33 @@ mod tests {
     fn handles_multibyte_chars_around_wikilink() {
         let out = rewrite("熊 [[Foo]] 老师", None, Some(Path::new("/d")));
         assert_eq!(out, "熊 [Foo](/d/Foo.md) 老师");
+    }
+
+    #[test]
+    fn explicit_markdown_extensions_are_stripped_case_insensitively() {
+        assert_eq!(
+            rewrite("[[README.MD]]", None, Some(Path::new("/d"))),
+            "[README](/d/README.md)"
+        );
+        assert_eq!(
+            rewrite(
+                "[[Guide.MarkDown#intro|Read it]]",
+                None,
+                Some(Path::new("/d"))
+            ),
+            "[Read it](/d/Guide.md)"
+        );
+    }
+
+    #[test]
+    fn unsupported_markdown_extensions_are_not_stripped() {
+        assert_eq!(
+            rewrite("[[Notes.mkd]]", None, Some(Path::new("/d"))),
+            "[Notes.mkd](/d/Notes.mkd.md)"
+        );
+        assert_eq!(
+            rewrite("[[Notes.mdown]]", None, Some(Path::new("/d"))),
+            "[Notes.mdown](/d/Notes.mdown.md)"
+        );
     }
 }

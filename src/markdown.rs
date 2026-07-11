@@ -162,7 +162,7 @@ fn quote_prefix_chars(depth: usize) -> usize {
     "│ ".chars().count() * depth
 }
 
-fn push_html(
+fn push_inline_html(
     raw: &str,
     depth: usize,
     pending: &mut bool,
@@ -195,6 +195,38 @@ fn push_html(
             *pending = true;
         }
     }
+}
+
+fn push_block_html(
+    raw: &str,
+    depth: usize,
+    pending: &mut bool,
+    spans: &mut Vec<Span<'static>>,
+    table: &mut Option<TableBuf>,
+    lines: &mut Vec<Line<'static>>,
+) {
+    if table.is_some() {
+        push_inline_html(raw, depth, pending, spans, table, lines);
+        return;
+    }
+
+    flush_block(spans, lines);
+    let style = Style::default().fg(Color::DarkGray);
+    let mut segments = raw.split('\n').peekable();
+    while let Some(segment) = segments.next() {
+        if segment.is_empty() && segments.peek().is_none() {
+            break;
+        }
+        let mut row = Vec::new();
+        if depth > 0 {
+            row.push(quote_prefix_span(depth));
+        }
+        if !segment.is_empty() {
+            row.push(Span::styled(segment.to_string(), style));
+        }
+        lines.push(Line::from(row));
+    }
+    *pending = depth > 0;
 }
 
 #[cfg(test)]
@@ -508,8 +540,18 @@ pub fn parse_full_with(
                 lines.push(Line::default());
                 quote_prefix_pending = quote_depth > 0;
             }
-            Event::Html(raw) | Event::InlineHtml(raw) => {
-                push_html(
+            Event::Html(raw) => {
+                push_block_html(
+                    &raw,
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                    &mut lines,
+                );
+            }
+            Event::InlineHtml(raw) => {
+                push_inline_html(
                     &raw,
                     quote_depth,
                     &mut quote_prefix_pending,
@@ -1025,6 +1067,8 @@ fn border_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::DisplayLayout;
+    use ratatui::{Terminal, backend::TestBackend, widgets::Paragraph};
 
     fn flatten_text(lines: &[Line<'static>]) -> String {
         lines
@@ -1843,6 +1887,61 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected visible HTML span {html:?}"));
             assert_eq!(span.style.fg, Some(Color::DarkGray));
         }
+    }
+
+    #[test]
+    fn block_html_and_following_prose_occupy_distinct_display_rows() {
+        let result = parse_full("<section>\nalpha\n</section>\n\nafter");
+        let visible_lines: Vec<String> = result
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .filter(|line: &String| !line.is_empty())
+            .collect();
+        assert_eq!(visible_lines, ["<section>", "alpha", "</section>", "after"]);
+        assert!(
+            result
+                .lines
+                .iter()
+                .all(|line| line.spans.iter().all(|span| !span.content.contains('\n'))),
+            "block HTML must not leave control newlines inside logical spans"
+        );
+
+        let layout = DisplayLayout::build(&result.lines, 40, false, Color::DarkGray);
+        assert_eq!(layout.total_rows(), result.lines.len());
+        let prose_line = result
+            .lines
+            .iter()
+            .position(|line| line.spans.iter().any(|span| span.content == "after"))
+            .unwrap();
+        assert_eq!(
+            layout.map().row_for_logical(prose_line, 0),
+            Some(prose_line)
+        );
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(Paragraph::new(layout.rows().to_vec()), frame.area());
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rendered_rows: Vec<String> = (0..8)
+            .map(|y| {
+                (0..40)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .filter(|row| !row.is_empty())
+            .collect();
+        assert_eq!(rendered_rows, visible_lines);
     }
 
     #[test]
