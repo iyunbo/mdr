@@ -112,4 +112,4 @@ to revert to the single-color `code_color` rendering.
 
 ## License
 
-Licensed under either of [MIT](https://opensource.org/licenses/MIT) or [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) at your option.
+Licensed under the [MIT License](LICENSE).
