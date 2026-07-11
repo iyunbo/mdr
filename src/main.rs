@@ -79,9 +79,16 @@ where
         Some(path) => path.clone(),
         None => current_dir()?,
     };
-    if path.is_file() {
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AppError::MissingPath(path));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.is_file() {
         Ok(Startup::File(path))
-    } else if path.is_dir() {
+    } else if metadata.is_dir() {
         Ok(Startup::Directory(path))
     } else {
         Err(AppError::MissingPath(path))
@@ -552,6 +559,31 @@ mod tests {
     use std::fs as stdfs;
     use std::path::Path;
 
+    #[cfg(unix)]
+    struct PermissionRestore {
+        path: PathBuf,
+        permissions: stdfs::Permissions,
+    }
+
+    #[cfg(unix)]
+    impl Drop for PermissionRestore {
+        fn drop(&mut self) {
+            let _ = stdfs::set_permissions(&self.path, self.permissions.clone());
+        }
+    }
+
+    #[cfg(unix)]
+    fn make_unreadable(path: &Path) -> PermissionRestore {
+        use std::os::unix::fs::PermissionsExt;
+
+        let permissions = stdfs::metadata(path).unwrap().permissions();
+        stdfs::set_permissions(path, stdfs::Permissions::from_mode(0o000)).unwrap();
+        PermissionRestore {
+            path: path.to_path_buf(),
+            permissions,
+        }
+    }
+
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
     }
@@ -722,6 +754,55 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err.to_string(), "IO error: cwd unavailable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_failure_is_not_reported_as_a_missing_path() {
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        stdfs::create_dir(&locked).unwrap();
+        let file = locked.join("document.md");
+        stdfs::write(&file, "content").unwrap();
+        let _restore = make_unreadable(&locked);
+
+        let err = classify_startup(&Cli { path: Some(file) }).unwrap_err();
+
+        assert!(
+            matches!(err, AppError::Io(ref error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_unreadable_directory_walk_failure_is_propagated() {
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        stdfs::create_dir(&locked).unwrap();
+        let _restore = make_unreadable(&locked);
+        let startup = classify_startup(&Cli { path: Some(locked) }).unwrap();
+
+        let err = prepare_startup(&mut App::new(Config::default()), startup).unwrap_err();
+
+        assert!(
+            matches!(err, AppError::Io(ref error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_unreadable_directory_walk_failure_is_propagated() {
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        stdfs::create_dir(&locked).unwrap();
+        let _restore = make_unreadable(&locked);
+        let startup = classify_startup_with(&Cli { path: None }, || Ok(locked)).unwrap();
+
+        let err = prepare_startup(&mut App::new(Config::default()), startup).unwrap_err();
+
+        assert!(
+            matches!(err, AppError::Io(ref error) if error.kind() == std::io::ErrorKind::PermissionDenied)
+        );
     }
 
     #[test]
