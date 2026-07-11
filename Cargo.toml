@@ -19,7 +19,7 @@ pulldown-cmark = "0.11"
 thiserror = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time"] }
 unicode-width = "0.2"
 syntect = { version = "5", default-features = false, features = [
     "default-fancy",
@@ -38,7 +38,7 @@ version = "0.29"
 [dependencies.ratatui-image]
 version = "11.0.0-alpha.2"
 default-features = false
-features = ["crossterm", "image-defaults"]
+features = ["crossterm"]
 
 [dependencies.image]
 version = "0.25"
