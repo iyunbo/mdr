@@ -1,10 +1,11 @@
+use crate::display::{DisplayLayout, DisplayMap};
 use crate::markdown::{ImageRef, LinkRef};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::Paragraph,
 };
 use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ pub struct PreviewParams<'a> {
     pub images: &'a [ImageRef],
     pub links: &'a [LinkRef],
     pub selected_link: Option<usize>,
-    pub scroll: u16,
+    pub scroll: usize,
     pub title: &'a str,
     pub show_line_numbers: bool,
     pub line_number_color: Color,
@@ -23,7 +24,8 @@ pub struct PreviewParams<'a> {
 
 pub struct RenderedPreview {
     pub body_area: Rect,
-    pub gutter_width: u16,
+    pub map: DisplayMap,
+    pub image_requests: Vec<PathBuf>,
 }
 
 pub fn render(
@@ -47,54 +49,35 @@ pub fn render(
     );
     frame.render_widget(title, title_area);
 
-    let image_rows: Vec<bool> = compute_image_rows(params.lines.len(), params.images);
-
     let selected = params
         .selected_link
         .and_then(|i| params.links.get(i))
         .filter(|link| link.line < params.lines.len());
 
-    let gutter_width: u16 = if params.show_line_numbers {
-        let total = params.lines.len();
-        let digits = total.to_string().len().max(2);
-        let num_style = Style::default().fg(params.line_number_color);
-        let numbered: Vec<Line<'_>> = params
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(i, line)| {
-                let inner = render_spans(i, line, selected);
-                let mut spans: Vec<Span<'_>> = Vec::with_capacity(inner.len() + 1);
-                let prefix = if image_rows.get(i).copied().unwrap_or(false) {
-                    " ".repeat(digits + 1)
-                } else {
-                    format!("{:>width$} ", i + 1, width = digits)
-                };
-                spans.push(Span::styled(prefix, num_style));
-                spans.extend(inner);
-                Line::from(spans)
-            })
-            .collect();
-        let paragraph = Paragraph::new(numbered)
-            .wrap(Wrap { trim: false })
-            .scroll((params.scroll, 0));
-        frame.render_widget(paragraph, body_area);
-        (digits + 1) as u16
-    } else {
-        let lines: Vec<Line<'_>> = params
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(i, line)| Line::from(render_spans(i, line, selected)))
-            .collect();
-        let paragraph = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((params.scroll, 0));
-        frame.render_widget(paragraph, body_area);
-        0
-    };
+    let highlighted: Vec<Line<'static>> = params
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| match selected {
+            Some(link) if link.line == i => highlight_range(line, link.col_start, link.col_end),
+            _ => line.clone(),
+        })
+        .collect();
+    let layout = DisplayLayout::build(
+        &highlighted,
+        body_area.width,
+        params.show_line_numbers,
+        params.line_number_color,
+    );
+    let start = params.scroll.min(layout.total_rows());
+    let end = start
+        .saturating_add(body_area.height as usize)
+        .min(layout.total_rows());
+    let mut visible = layout.rows()[start..end].to_vec();
+    suppress_image_gutters(&mut visible, start, &layout, params.images);
+    frame.render_widget(Paragraph::new(visible), body_area);
 
-    if let Some(picker) = picker
+    let image_requests = if let Some(picker) = picker
         && picker.protocol_type() == ratatui_image::picker::ProtocolType::Kitty
     {
         render_images(
@@ -102,63 +85,102 @@ pub fn render(
             body_area,
             params.images,
             params.scroll,
-            picker,
+            layout.map(),
             image_cache,
         );
-    }
+        visible_image_requests(
+            body_area,
+            params.scroll,
+            layout.map(),
+            params.images,
+            image_cache,
+        )
+    } else {
+        Vec::new()
+    };
 
     RenderedPreview {
         body_area,
-        gutter_width,
+        map: layout.map().clone(),
+        image_requests,
     }
 }
 
-/// Borrow each span's text instead of cloning the owned String inside
-/// ratatui's `Cow::Owned(String)` — saves O(content) allocations per frame.
-/// The selected link's line is the only one whose spans actually need to be
-/// rebuilt (split + reverse-modifier).
-fn render_spans<'a>(
-    i: usize,
-    line: &'a Line<'static>,
-    selected: Option<&LinkRef>,
-) -> Vec<Span<'a>> {
-    match selected {
-        Some(link) if link.line == i => highlight_range(line, link.col_start, link.col_end).spans,
-        _ => line
-            .spans
-            .iter()
-            .map(|s| Span::styled(s.content.as_ref(), s.style))
-            .collect(),
+fn visible_image_requests(
+    body: Rect,
+    scroll: usize,
+    map: &DisplayMap,
+    images: &[ImageRef],
+    cache: &HashMap<PathBuf, StatefulProtocol>,
+) -> Vec<PathBuf> {
+    if body.width == 0 || body.height == 0 {
+        return Vec::new();
     }
+    let viewport_end = scroll.saturating_add(body.height as usize);
+    images
+        .iter()
+        .filter_map(|image| {
+            if cache.contains_key(&image.path) {
+                return None;
+            }
+            let start = map.row_for_logical(image.line_offset, 0)?;
+            let end = start.saturating_add(usize::from(image.height));
+            (start < viewport_end && end > scroll).then(|| image.path.clone())
+        })
+        .collect()
 }
 
-fn compute_image_rows(total_lines: usize, images: &[ImageRef]) -> Vec<bool> {
-    let mut v = vec![false; total_lines];
-    for img in images {
-        let start = img.line_offset.min(total_lines);
-        let end = (start + img.height as usize).min(total_lines);
-        for slot in v.iter_mut().take(end).skip(start) {
-            *slot = true;
+fn suppress_image_gutters(
+    visible: &mut [Line<'static>],
+    visible_start: usize,
+    layout: &DisplayLayout,
+    images: &[ImageRef],
+) {
+    let gutter_width = layout.gutter_width();
+    if gutter_width == 0 {
+        return;
+    }
+    let visible_end = visible_start.saturating_add(visible.len());
+    let map = layout.map();
+
+    for image in images {
+        let logical_end = image.line_offset.saturating_add(image.height as usize);
+        for logical_line in image.line_offset..logical_end {
+            let Some(row_start) = map.row_for_logical(logical_line, 0) else {
+                continue;
+            };
+            let row_end = map
+                .row_for_logical(logical_line.saturating_add(1), 0)
+                .unwrap_or_else(|| layout.total_rows());
+            for display_row in row_start.max(visible_start)..row_end.min(visible_end) {
+                let line = &mut visible[display_row - visible_start];
+                if let Some(gutter) = line.spans.first_mut() {
+                    *gutter = Span::styled(" ".repeat(gutter_width as usize), gutter.style);
+                }
+            }
         }
     }
-    v
 }
 
 fn render_images(
     frame: &mut Frame,
     body: Rect,
     images: &[ImageRef],
-    scroll: u16,
-    picker: &Picker,
+    scroll: usize,
+    map: &DisplayMap,
     image_cache: &mut HashMap<PathBuf, StatefulProtocol>,
 ) {
-    let scroll = scroll as i32;
-    let body_top = body.y as i32;
-    let body_bottom = (body.y + body.height) as i32;
+    let scroll = i64::try_from(scroll).unwrap_or(i64::MAX);
+    let body_top = i64::from(body.y);
+    let body_bottom = i64::from(body.y.saturating_add(body.height));
 
     for img in images {
-        let on_screen_y = body_top + img.line_offset as i32 - scroll;
-        let on_screen_bottom = on_screen_y + img.height as i32;
+        let Some(display_row) = image_display_row(map, img.line_offset) else {
+            continue;
+        };
+        let display_row = i64::try_from(display_row).unwrap_or(i64::MAX);
+        let on_screen_y = body_top.saturating_add(display_row).saturating_sub(scroll);
+        let on_screen_bottom = on_screen_y.saturating_add(i64::from(img.height));
         if on_screen_bottom <= body_top || on_screen_y >= body_bottom {
             continue;
         }
@@ -177,18 +199,15 @@ fn render_images(
             continue;
         }
 
-        let state = match image_cache.get_mut(&img.path) {
-            Some(s) => s,
-            None => {
-                let Some(loaded) = load_image(picker, &img.path) else {
-                    continue;
-                };
-                evict_if_full(image_cache, &img.path);
-                image_cache.entry(img.path.clone()).or_insert(loaded)
-            }
+        let Some(state) = image_cache.get_mut(&img.path) else {
+            continue;
         };
         frame.render_stateful_widget(StatefulImage::new(), rect, state);
     }
+}
+
+fn image_display_row(map: &DisplayMap, logical_line: usize) -> Option<usize> {
+    map.row_for_logical(logical_line, 0)
 }
 
 /// Apply `Modifier::REVERSED` to the character range `[col_start, col_end)` of
@@ -229,31 +248,157 @@ fn highlight_range(line: &Line<'static>, col_start: usize, col_end: usize) -> Li
     Line::from(out)
 }
 
-/// Cap on decoded images held in memory across browsing sessions. Images
-/// are dropped from the cache only when this is exceeded — drops are
-/// arbitrary (HashMap iteration order), which is acceptable since the goal
-/// is bounding memory, not optimizing reuse.
-const IMAGE_CACHE_CAP: usize = 32;
-
-fn evict_if_full(cache: &mut HashMap<PathBuf, StatefulProtocol>, keep: &PathBuf) {
-    if cache.len() < IMAGE_CACHE_CAP {
-        return;
-    }
-    let victim = cache.keys().find(|k| *k != keep).cloned();
-    if let Some(k) = victim {
-        cache.remove(&k);
-    }
-}
-
-fn load_image(picker: &Picker, path: &PathBuf) -> Option<StatefulProtocol> {
-    let img = image::ImageReader::open(path).ok()?.decode().ok()?;
-    Some(picker.new_resize_protocol(img))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn preview_returns_visible_missing_image_paths() {
+        let path = PathBuf::from("/tmp/missing.png");
+        let lines = vec![Line::from("[image]")];
+        let layout = crate::display::DisplayLayout::build(&lines, 10, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path: path.clone(),
+            line_offset: 0,
+            height: 1,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 10, 2),
+            0,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert_eq!(requests, vec![path]);
+    }
+
+    #[test]
+    fn preview_requests_only_missing_images_intersecting_the_viewport() {
+        let lines = vec![Line::from("0"), Line::from("1"), Line::from("2")];
+        let layout = crate::display::DisplayLayout::build(&lines, 10, false, Color::DarkGray);
+        let spanning_path = PathBuf::from("spanning.png");
+        let below_path = PathBuf::from("below.png");
+        let cached_path = PathBuf::from("cached.png");
+        let images = vec![
+            ImageRef {
+                path: spanning_path.clone(),
+                line_offset: 0,
+                height: 2,
+            },
+            ImageRef {
+                path: below_path,
+                line_offset: 2,
+                height: 1,
+            },
+            ImageRef {
+                path: cached_path.clone(),
+                line_offset: 1,
+                height: 1,
+            },
+        ];
+        let mut cache = HashMap::new();
+        cache.insert(
+            cached_path,
+            Picker::halfblocks().new_resize_protocol(image::DynamicImage::new_rgba8(1, 1)),
+        );
+
+        let requests =
+            visible_image_requests(Rect::new(0, 0, 10, 1), 1, layout.map(), &images, &cache);
+
+        assert_eq!(requests, vec![spanning_path]);
+    }
+
+    #[test]
+    fn visible_image_request_bounds_saturate_for_large_scroll_values() {
+        let path = PathBuf::from("small.png");
+        let lines = vec![Line::from("image")];
+        let layout = crate::display::DisplayLayout::build(&lines, 10, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 1,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 10, u16::MAX),
+            usize::MAX,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn does_not_request_wrapped_image_after_render_rectangle_leaves_viewport() {
+        let path = PathBuf::from("wrapped-placeholder.png");
+        let lines = vec![Line::from("abcdefghij"), Line::from("")];
+        let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 2,
+        }];
+
+        assert_eq!(layout.map().row_for_logical(1, 0), Some(3));
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 4, 1),
+            2,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn does_not_request_images_for_zero_height_body() {
+        let path = PathBuf::from("zero-height.png");
+        let lines = vec![Line::from("0"), Line::from("1")];
+        let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 2,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 4, 0),
+            1,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn does_not_request_images_for_zero_width_body() {
+        let path = PathBuf::from("zero-width.png");
+        let lines = vec![Line::from("image")];
+        let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 1,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 0, 1),
+            0,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
 
     #[test]
     fn wraps_long_preview_lines_instead_of_truncating() {
@@ -286,5 +431,57 @@ mod tests {
         assert_eq!(buffer.cell((0, 1)).unwrap().symbol(), "一");
         assert_eq!(buffer.cell((8, 1)).unwrap().symbol(), "五");
         assert_eq!(buffer.cell((0, 2)).unwrap().symbol(), "六");
+    }
+
+    #[test]
+    fn image_offset_uses_wrapped_visual_row() {
+        let lines = vec![Line::from("abcdefghij"), Line::from("")];
+        let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
+        assert_eq!(image_display_row(layout.map(), 1), Some(3));
+    }
+
+    #[test]
+    fn image_rows_suppress_line_number_gutters_without_kitty() {
+        let mut terminal = Terminal::new(TestBackend::new(8, 6)).unwrap();
+        let lines = vec![
+            Line::from("ok"),
+            Line::from("abcdef"),
+            Line::from(""),
+            Line::from("after"),
+        ];
+        let images = vec![ImageRef {
+            path: PathBuf::from("missing.png"),
+            line_offset: 1,
+            height: 2,
+        }];
+        let mut image_cache = HashMap::new();
+
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    PreviewParams {
+                        lines: &lines,
+                        images: &images,
+                        links: &[],
+                        selected_link: None,
+                        scroll: 0,
+                        title: "t",
+                        show_line_numbers: true,
+                        line_number_color: Color::DarkGray,
+                    },
+                    None,
+                    &mut image_cache,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.cell((1, 1)).unwrap().symbol(), "1");
+        assert_eq!(buffer.cell((1, 2)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, 3)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, 4)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((1, 5)).unwrap().symbol(), "4");
     }
 }

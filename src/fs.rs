@@ -1,22 +1,20 @@
 use crate::error::AppError;
 use std::path::{Path, PathBuf};
 
-pub fn read_file(path: &str) -> Result<String, AppError> {
-    let content = std::fs::read_to_string(path)?;
-    Ok(content)
+pub fn read_file(path: &Path) -> Result<String, AppError> {
+    Ok(std::fs::read_to_string(path)?)
 }
 
 pub fn is_markdown_path(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("md") | Some("markdown")
-    )
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
 pub async fn read_file_async(path: PathBuf) -> Result<String, AppError> {
-    tokio::fs::read_to_string(&path)
+    tokio::task::spawn_blocking(move || read_file(&path))
         .await
-        .map_err(AppError::from)
+        .map_err(|e| AppError::Other(format!("File read task failed: {e}")))?
 }
 
 #[derive(Debug, Clone)]
@@ -143,15 +141,45 @@ mod tests {
     fn test_read_file_returns_content() {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         writeln!(f, "# Hello mdr").unwrap();
-        let path = f.path().to_str().unwrap().to_string();
-        let content = read_file(&path).unwrap();
+        let content = read_file(f.path()).unwrap();
         assert!(content.contains("# Hello mdr"));
     }
 
     #[test]
     fn test_read_file_missing_returns_error() {
-        let result = read_file("/tmp/this_file_does_not_exist_mdr.md");
+        let result = read_file(Path::new("/tmp/this_file_does_not_exist_mdr.md"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn markdown_extensions_are_case_insensitive() {
+        assert!(is_markdown_path(Path::new("README.MD")));
+        assert!(is_markdown_path(Path::new("note.MarkDown")));
+    }
+
+    #[test]
+    fn unrelated_markdown_like_extensions_are_rejected() {
+        assert!(!is_markdown_path(Path::new("note.mkd")));
+        assert!(!is_markdown_path(Path::new("note.mdown")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_file_accepts_non_utf8_path() {
+        let dir = tempfile::tempdir().unwrap();
+
+        #[cfg(not(target_os = "macos"))]
+        use std::os::unix::ffi::OsStringExt;
+        #[cfg(not(target_os = "macos"))]
+        let name = std::ffi::OsString::from_vec(vec![b'n', 0x80, b'.', b'm', b'd']);
+        // macOS rejects invalid UTF-8 file names with EILSEQ before read_file
+        // runs, so its branch still exercises the Path-based API directly.
+        #[cfg(target_os = "macos")]
+        let name = std::ffi::OsString::from("note.md");
+        let path = dir.path().join(name);
+        std::fs::write(&path, "ok").unwrap();
+
+        assert_eq!(read_file(&path).unwrap(), "ok");
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # mdr — Markdown Reader Implementation Plan
 
+> **Historical learning artifact:** This document records the original 2026-04-10 build path. It is not the current implementation tracker; use the dated quality-improvement spec and plans for current work.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build a polished TUI markdown reader in Rust, learning core language concepts through 7 incremental phases.

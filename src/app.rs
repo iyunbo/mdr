@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::display::DisplayMap;
 use crate::error::AppError;
 use crate::fs::{self, FileNode};
 use crate::keys::{self, Action, KeyCombo};
@@ -7,12 +8,12 @@ use crate::wikilink;
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const HISTORY_CAP: usize = 100;
+const IMAGE_CACHE_CAP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchDirection {
@@ -24,6 +25,33 @@ pub enum SearchDirection {
 pub struct SearchInput {
     pub direction: SearchDirection,
     pub buffer: String,
+}
+
+struct SearchTargetLine {
+    folded: String,
+    source_offsets: Vec<usize>,
+}
+
+impl SearchTargetLine {
+    fn from_chars(chars: impl IntoIterator<Item = char>) -> Self {
+        let mut folded = String::new();
+        let mut source_offsets = Vec::new();
+        for (source_offset, ch) in chars.into_iter().enumerate() {
+            for folded_ch in ch.to_lowercase() {
+                folded.push(folded_ch);
+                source_offsets.push(source_offset);
+            }
+        }
+        Self {
+            folded,
+            source_offsets,
+        }
+    }
+
+    fn source_offset_at_byte(&self, byte_offset: usize) -> Option<usize> {
+        let folded_char_offset = self.folded.get(..byte_offset)?.chars().count();
+        self.source_offsets.get(folded_char_offset).copied()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -39,10 +67,22 @@ pub enum AppState {
     Loading,
 }
 
+#[derive(Debug, Clone)]
+enum PendingLoad {
+    Open {
+        previous_state: AppState,
+    },
+    History {
+        previous_state: AppState,
+        target_pos: usize,
+        target_scroll: usize,
+    },
+}
+
 pub struct App {
     pub running: bool,
     pub state: AppState,
-    pub scroll: u16,
+    pub scroll: usize,
     pub content: Option<String>,
     pub file_name: Option<String>,
     pub base_dir: Option<PathBuf>,
@@ -59,12 +99,17 @@ pub struct App {
     pub pending_g: bool,
     pub selected_link: Option<usize>,
     pub status_message: Option<String>,
+    pub startup_warnings: Vec<String>,
     pub picker: Option<Picker>,
     pub image_cache: HashMap<PathBuf, StatefulProtocol>,
+    pub image_requests: Vec<PathBuf>,
+    pub pending_images: HashSet<PathBuf>,
     /// Body area of the preview pane from the last frame, used to map mouse
     /// click coordinates to (line, col). `None` until a viewing frame has been
     /// rendered.
     pub last_preview_body: Option<Rect>,
+    /// Visual-row mapping produced by the most recently rendered preview.
+    pub display_map: Option<DisplayMap>,
     /// Width in cells of the line-number gutter from the last frame (0 when
     /// line numbers are disabled).
     pub last_gutter_width: u16,
@@ -72,10 +117,7 @@ pub struct App {
     /// file currently visible; capped at HISTORY_CAP entries (oldest dropped).
     pub history: VecDeque<HistoryEntry>,
     pub history_pos: Option<usize>,
-    /// Set together by `nav_step` callers (paired with `pending_scroll`). The
-    /// next `set_content` applies the scroll and skips appending to history.
-    pub suppress_history_push: bool,
-    pub pending_scroll: Option<u16>,
+    pending_load: Option<PendingLoad>,
     /// Cached parse of the current `content`. Cleared by `set_content` and
     /// `invalidate_caches`. Held in `Rc` so callers can keep a snapshot
     /// alive across `&mut self` operations.
@@ -91,7 +133,7 @@ pub struct App {
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub path: PathBuf,
-    pub scroll: u16,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +144,26 @@ pub enum NavDir {
 
 impl App {
     pub fn new(config: Config) -> Self {
-        let keymap = keys::build_keymap(&config);
+        let keys::KeymapResult {
+            keymap,
+            warnings: mut startup_warnings,
+        } = keys::build_keymap(&config);
+        for (field, value) in [
+            ("h1_color", config.theme.h1_color.as_str()),
+            ("heading_color", config.theme.heading_color.as_str()),
+            ("code_color", config.theme.code_color.as_str()),
+            ("line_number_color", config.theme.line_number_color.as_str()),
+        ] {
+            if markdown::parse_color(value).is_none() {
+                startup_warnings.push(format!("Unknown theme color '{value}' for {field}"));
+            }
+        }
+        if !markdown::syntax_theme_exists(&config.theme.syntax_theme) {
+            startup_warnings.push(format!(
+                "Unknown syntax theme '{}'",
+                config.theme.syntax_theme
+            ));
+        }
         let render_cfg = markdown::RenderConfig {
             h1_color: markdown::color_from_str(&config.theme.h1_color),
             heading_color: markdown::color_from_str(&config.theme.heading_color),
@@ -131,18 +192,85 @@ impl App {
             pending_g: false,
             selected_link: None,
             last_preview_body: None,
+            display_map: None,
             last_gutter_width: 0,
             history: VecDeque::new(),
             history_pos: None,
-            suppress_history_push: false,
-            pending_scroll: None,
+            pending_load: None,
             cached_parse: None,
             tree_index: None,
             render_cfg,
             status_message: None,
+            startup_warnings,
             picker: None,
             image_cache: HashMap::new(),
+            image_requests: Vec::new(),
+            pending_images: HashSet::new(),
         }
+    }
+
+    pub fn queue_image_decode(&mut self, path: PathBuf) {
+        if !self.image_cache.contains_key(&path) && self.pending_images.insert(path.clone()) {
+            self.image_requests.push(path);
+        }
+    }
+
+    pub fn take_image_requests(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.image_requests)
+    }
+
+    pub fn image_decode_failed(&mut self, path: &Path) {
+        self.pending_images.remove(path);
+    }
+
+    pub fn install_decoded_image(&mut self, path: PathBuf, image: image::DynamicImage) -> bool {
+        self.install_decoded_image_with(path, image, |picker, image| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                picker.new_resize_protocol(image)
+            }))
+            .map_err(|_| "image protocol creation panicked".to_string())
+        })
+    }
+
+    fn install_decoded_image_with<F>(
+        &mut self,
+        path: PathBuf,
+        image: image::DynamicImage,
+        create_protocol: F,
+    ) -> bool
+    where
+        F: FnOnce(&Picker, image::DynamicImage) -> Result<StatefulProtocol, String>,
+    {
+        self.pending_images.remove(&path);
+        let Some(picker) = self.picker.as_ref() else {
+            return false;
+        };
+        let Ok(protocol) = create_protocol(picker, image) else {
+            return false;
+        };
+
+        let target_len_before_insert = if self.image_cache.contains_key(&path) {
+            IMAGE_CACHE_CAP
+        } else {
+            IMAGE_CACHE_CAP - 1
+        };
+        while self.image_cache.len() > target_len_before_insert {
+            let Some(evicted) = self
+                .image_cache
+                .keys()
+                .find(|cached| *cached != &path)
+                .cloned()
+            else {
+                break;
+            };
+            self.image_cache.remove(&evicted);
+        }
+        self.image_cache.insert(path, protocol);
+        true
+    }
+
+    pub fn take_startup_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.startup_warnings)
     }
 
     pub fn quit(&mut self) {
@@ -183,7 +311,12 @@ impl App {
         match self.state {
             AppState::Viewing => {
                 let max = self.total_lines().saturating_sub(1);
-                self.scroll = idx.min(max) as u16;
+                let logical_line = idx.min(max);
+                self.scroll = self
+                    .display_map
+                    .as_ref()
+                    .and_then(|map| map.row_for_logical(logical_line, 0))
+                    .unwrap_or(logical_line);
             }
             AppState::Browsing => {
                 self.tree_cursor = idx.min(self.tree_max_index());
@@ -196,8 +329,8 @@ impl App {
     pub fn goto_bottom(&mut self, page_size: usize) {
         match self.state {
             AppState::Viewing => {
-                let total = self.total_lines();
-                self.scroll = total.saturating_sub(page_size) as u16;
+                let total = self.total_display_rows();
+                self.scroll = total.saturating_sub(page_size);
             }
             AppState::Browsing => self.tree_cursor = self.tree_max_index(),
             AppState::Loading => {}
@@ -207,8 +340,8 @@ impl App {
     pub fn half_page_down(&mut self, half_page: usize) {
         match self.state {
             AppState::Viewing => {
-                let max = self.total_lines().saturating_sub(1) as u16;
-                self.scroll = self.scroll.saturating_add(half_page as u16).min(max);
+                let max = self.total_display_rows().saturating_sub(1);
+                self.scroll = self.scroll.saturating_add(half_page).min(max);
             }
             AppState::Browsing => {
                 self.tree_cursor = (self.tree_cursor + half_page).min(self.tree_max_index());
@@ -220,7 +353,7 @@ impl App {
     pub fn half_page_up(&mut self, half_page: usize) {
         match self.state {
             AppState::Viewing => {
-                self.scroll = self.scroll.saturating_sub(half_page as u16);
+                self.scroll = self.scroll.saturating_sub(half_page);
             }
             AppState::Browsing => {
                 self.tree_cursor = self.tree_cursor.saturating_sub(half_page);
@@ -231,6 +364,24 @@ impl App {
 
     fn total_lines(&mut self) -> usize {
         self.parse_current().lines.len()
+    }
+
+    fn total_display_rows(&mut self) -> usize {
+        self.display_map
+            .as_ref()
+            .map(DisplayMap::total_rows)
+            .unwrap_or_else(|| self.parse_current().lines.len())
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll = self.scroll.min(self.total_display_rows().saturating_sub(1));
+    }
+
+    pub fn set_display_map(&mut self, map: DisplayMap, body: Rect) {
+        self.last_preview_body = Some(body);
+        self.last_gutter_width = map.gutter_width();
+        self.display_map = Some(map);
+        self.clamp_scroll();
     }
 
     fn tree_max_index(&self) -> usize {
@@ -380,18 +531,16 @@ impl App {
 
     /// Pre-lowercased search target for the current state. Lowercasing once
     /// here avoids re-lowercasing each candidate line during the match loop.
-    fn search_target_lines_lower(&mut self) -> Vec<String> {
+    fn search_target_lines_lower(&mut self) -> Vec<SearchTargetLine> {
         match self.state {
             AppState::Viewing => self
                 .parse_current()
                 .lines
                 .iter()
                 .map(|line| {
-                    let mut s = String::new();
-                    for span in &line.spans {
-                        s.push_str(span.content.as_ref());
-                    }
-                    s.to_lowercase()
+                    SearchTargetLine::from_chars(
+                        line.spans.iter().flat_map(|span| span.content.chars()),
+                    )
                 })
                 .collect(),
             AppState::Browsing => {
@@ -399,24 +548,43 @@ impl App {
                     return Vec::new();
                 };
                 let mut names = Vec::new();
-                tree.visit_visible(0, &mut |_, n| names.push(n.name().to_lowercase()));
+                tree.visit_visible(0, &mut |_, n| {
+                    names.push(SearchTargetLine::from_chars(n.name().chars()));
+                });
                 names
             }
             AppState::Loading => Vec::new(),
         }
     }
 
-    fn current_search_index(&self) -> usize {
+    fn current_search_index(&mut self) -> usize {
         match self.state {
-            AppState::Viewing => self.scroll as usize,
+            AppState::Viewing => {
+                let logical_lines = self.parse_current().lines.len();
+                self.display_map
+                    .as_ref()
+                    .and_then(|map| {
+                        (0..logical_lines).rev().find(|&line| {
+                            map.row_for_logical(line, 0)
+                                .is_some_and(|row| row <= self.scroll)
+                        })
+                    })
+                    .unwrap_or_else(|| self.scroll.min(logical_lines.saturating_sub(1)))
+            }
             AppState::Browsing => self.tree_cursor,
             AppState::Loading => 0,
         }
     }
 
-    fn jump_to(&mut self, idx: usize) {
+    fn jump_to(&mut self, idx: usize, char_offset: usize) {
         match self.state {
-            AppState::Viewing => self.scroll = idx as u16,
+            AppState::Viewing => {
+                self.scroll = self
+                    .display_map
+                    .as_ref()
+                    .and_then(|map| map.row_for_logical(idx, char_offset))
+                    .unwrap_or(idx);
+            }
             AppState::Browsing => self.tree_cursor = idx,
             AppState::Loading => {}
         }
@@ -462,17 +630,32 @@ impl App {
         };
 
         for i in order {
-            if lines[i].contains(&q) {
-                self.jump_to(i);
+            if let Some(byte_offset) = lines[i].folded.find(&q) {
+                let char_offset = lines[i]
+                    .source_offset_at_byte(byte_offset)
+                    .expect("non-empty search matches start at a folded character");
+                self.jump_to(i, char_offset);
                 return true;
             }
         }
         false
     }
 
-    pub fn set_loading(&mut self) {
+    pub fn begin_open_load(&mut self) {
+        self.pending_load = Some(PendingLoad::Open {
+            previous_state: self.state,
+        });
         self.state = AppState::Loading;
-        self.content = None;
+        self.load_error = None;
+    }
+
+    pub fn begin_history_load(&mut self, target_pos: usize, target_scroll: usize) {
+        self.pending_load = Some(PendingLoad::History {
+            previous_state: self.state,
+            target_pos,
+            target_scroll,
+        });
+        self.state = AppState::Loading;
         self.load_error = None;
     }
 
@@ -482,7 +665,9 @@ impl App {
         content: String,
         base_dir: Option<PathBuf>,
     ) {
-        if !self.suppress_history_push {
+        let pending_load = self.pending_load.take();
+        let is_history_load = matches!(pending_load, Some(PendingLoad::History { .. }));
+        if !is_history_load {
             self.save_scroll_to_history();
         }
         let derived_name = path
@@ -494,19 +679,26 @@ impl App {
         self.content = Some(content);
         self.file_name = Some(derived_name);
         self.base_dir = base_dir;
-        self.scroll = self.pending_scroll.take().unwrap_or(0);
+        self.scroll = match pending_load {
+            Some(PendingLoad::History {
+                target_pos,
+                target_scroll,
+                ..
+            }) => {
+                self.history_pos = Some(target_pos);
+                target_scroll
+            }
+            _ => 0,
+        };
         self.state = AppState::Viewing;
         // Note: image_cache is NOT cleared — keep decoded images so Back/Forward
-        // through history doesn't redecode. Capacity is bounded inside the
-        // renderer (see preview::render_images).
+        // through history doesn't redecode. Completion keeps it at capacity.
         self.selected_link = None;
         self.invalidate_parse_cache();
-        if let Some(p) = path {
-            if self.suppress_history_push {
-                self.suppress_history_push = false;
-            } else {
-                self.push_history(p);
-            }
+        if let Some(p) = path
+            && !is_history_load
+        {
+            self.push_history(p);
         }
     }
 
@@ -521,9 +713,10 @@ impl App {
         }
         self.content = Some(content);
         self.invalidate_parse_cache();
-        let max = self.total_lines().saturating_sub(1) as u16;
-        self.scroll = self.scroll.min(max);
-        self.state = AppState::Viewing;
+        self.clamp_scroll();
+        if self.pending_load.is_none() {
+            self.state = AppState::Viewing;
+        }
         self.load_error = None;
         true
     }
@@ -574,20 +767,18 @@ impl App {
         }
     }
 
-    /// Move the history cursor in `dir`. Returns the target path and the
-    /// scroll to restore, or `None` at a boundary.
-    pub fn nav_step(&mut self, dir: NavDir) -> Option<(PathBuf, u16)> {
-        let pos = self.history_pos?;
-        let new_pos = match dir {
-            NavDir::Back if pos == 0 => return None,
-            NavDir::Back => pos - 1,
-            NavDir::Forward if pos + 1 >= self.history.len() => return None,
-            NavDir::Forward => pos + 1,
-        };
+    /// Return the history target in `dir` without moving the cursor. The
+    /// current scroll is saved before the asynchronous load begins.
+    pub fn history_target(&mut self, dir: NavDir) -> Option<(usize, PathBuf, usize)> {
         self.save_scroll_to_history();
-        self.history_pos = Some(new_pos);
-        let entry = self.history.get(new_pos)?;
-        Some((entry.path.clone(), entry.scroll))
+        let pos = self.history_pos?;
+        let target = match dir {
+            NavDir::Back => pos.checked_sub(1)?,
+            NavDir::Forward if pos + 1 < self.history.len() => pos + 1,
+            NavDir::Forward => return None,
+        };
+        let entry = self.history.get(target)?;
+        Some((target, entry.path.clone(), entry.scroll))
     }
 
     /// Parse the current content (with wiki-link preprocessing) and cache the
@@ -625,11 +816,13 @@ impl App {
 
     fn invalidate_parse_cache(&mut self) {
         self.cached_parse = None;
+        self.display_map = None;
     }
 
     fn invalidate_tree_caches(&mut self) {
         self.tree_index = None;
         self.cached_parse = None;
+        self.display_map = None;
     }
 
     /// Cycle through links in the current view. `step` is +1 (next) or -1 (prev).
@@ -658,12 +851,17 @@ impl App {
         };
         self.selected_link = Some(next);
         self.status_message = None;
-        let line = result.links[next].line as u16;
-        let viewport = viewport.max(1) as u16;
-        if line < self.scroll {
-            self.scroll = line;
-        } else if line >= self.scroll.saturating_add(viewport) {
-            self.scroll = line.saturating_sub(viewport.saturating_sub(1));
+        let link = &result.links[next];
+        let row = self
+            .display_map
+            .as_ref()
+            .and_then(|map| map.row_for_logical(link.line, link.col_start))
+            .unwrap_or(link.line);
+        let viewport = viewport.max(1);
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll.saturating_add(viewport) {
+            self.scroll = row.saturating_sub(viewport.saturating_sub(1));
         }
     }
 
@@ -688,8 +886,11 @@ impl App {
         if local_col < self.last_gutter_width {
             return None;
         }
-        let char_col = (local_col - self.last_gutter_width) as usize;
-        let line_index = (term_row - body.y) as usize + self.scroll as usize;
+        let display_row = (term_row - body.y) as usize + self.scroll;
+        let (line_index, char_col) = match self.display_map.as_ref() {
+            Some(map) => map.logical_at_cell(display_row, local_col)?,
+            None => (display_row, (local_col - self.last_gutter_width) as usize),
+        };
         let result = self.parse_current();
         result
             .links
@@ -698,8 +899,15 @@ impl App {
     }
 
     pub fn set_error(&mut self, err: String) {
+        if let Some(pending_load) = self.pending_load.take() {
+            self.state = match pending_load {
+                PendingLoad::Open { previous_state }
+                | PendingLoad::History { previous_state, .. } => previous_state,
+            };
+        } else {
+            self.state = AppState::Browsing;
+        }
         self.load_error = Some(err);
-        self.state = AppState::Browsing;
     }
 
     pub fn selected_node(&self) -> Option<&FileNode> {
@@ -840,12 +1048,289 @@ fn build_tree_index(node: &FileNode, out: &mut HashMap<String, PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::style::Color;
     use std::fs as stdfs;
+
+    fn test_protocol() -> StatefulProtocol {
+        Picker::halfblocks().new_resize_protocol(image::DynamicImage::new_rgba8(1, 1))
+    }
+
+    #[test]
+    fn missing_image_is_queued_once_without_decoding_in_draw() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("/tmp/not-read-during-draw.png");
+
+        app.queue_image_decode(path.clone());
+        app.queue_image_decode(path.clone());
+
+        assert_eq!(app.take_image_requests(), vec![path.clone()]);
+        assert!(app.take_image_requests().is_empty());
+        assert!(app.pending_images.contains(&path));
+    }
+
+    #[test]
+    fn failed_image_decode_can_be_queued_again() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("/tmp/retry-image.png");
+
+        app.queue_image_decode(path.clone());
+        assert_eq!(app.take_image_requests(), vec![path.clone()]);
+        app.image_decode_failed(&path);
+        app.queue_image_decode(path.clone());
+
+        assert_eq!(app.take_image_requests(), vec![path]);
+    }
+
+    #[test]
+    fn successful_image_install_caps_cache_and_keeps_completed_entry() {
+        let mut app = App::new(Config::default());
+        app.picker = Some(Picker::halfblocks());
+        for index in 0..32 {
+            app.image_cache.insert(
+                PathBuf::from(format!("cached-{index}.png")),
+                test_protocol(),
+            );
+        }
+        let completed = PathBuf::from("completed.png");
+        app.queue_image_decode(completed.clone());
+        let _ = app.take_image_requests();
+
+        let installed =
+            app.install_decoded_image(completed.clone(), image::DynamicImage::new_rgba8(1, 1));
+
+        assert!(installed);
+        assert_eq!(app.image_cache.len(), 32);
+        assert!(app.image_cache.contains_key(&completed));
+        assert!(!app.pending_images.contains(&completed));
+    }
+
+    #[test]
+    fn missing_picker_clears_pending_without_installing_or_error() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("no-picker.png");
+        app.queue_image_decode(path.clone());
+        let _ = app.take_image_requests();
+
+        let installed =
+            app.install_decoded_image(path.clone(), image::DynamicImage::new_rgba8(1, 1));
+
+        assert!(!installed);
+        assert!(!app.pending_images.contains(&path));
+        assert!(!app.image_cache.contains_key(&path));
+        assert!(app.load_error.is_none());
+    }
+
+    #[test]
+    fn protocol_creation_failure_clears_pending_without_installing_or_error() {
+        let mut app = App::new(Config::default());
+        app.picker = Some(Picker::halfblocks());
+        let path = PathBuf::from("protocol-failure.png");
+        app.queue_image_decode(path.clone());
+        let _ = app.take_image_requests();
+
+        let installed = app.install_decoded_image_with(
+            path.clone(),
+            image::DynamicImage::new_rgba8(1, 1),
+            |_picker, _image| Err("protocol failed".to_string()),
+        );
+
+        assert!(!installed);
+        assert!(!app.pending_images.contains(&path));
+        assert!(!app.image_cache.contains_key(&path));
+        assert!(app.load_error.is_none());
+    }
 
     fn make_app_with_tree(tree: FileNode) -> App {
         let mut app = App::new(Config::default());
         app.tree = Some(tree);
         app
+    }
+
+    fn app_with_history(names: &[&str]) -> App {
+        let mut app = App::new(Config::default());
+        for name in names {
+            app.set_content(
+                Some(PathBuf::from(format!("/n/{name}.md"))),
+                (*name).to_string(),
+                Some(PathBuf::from("/n")),
+            );
+        }
+        app
+    }
+
+    #[test]
+    fn app_reports_every_invalid_theme_value_in_stable_order() {
+        let mut cfg = Config::default();
+        cfg.theme.h1_color = "bad-h1".into();
+        cfg.theme.heading_color = "bad-heading".into();
+        cfg.theme.code_color = "bad-code".into();
+        cfg.theme.line_number_color = "bad-line-number".into();
+        cfg.theme.syntax_theme = "not-a-theme".into();
+
+        let app = App::new(cfg);
+
+        assert_eq!(
+            app.startup_warnings,
+            [
+                "Unknown theme color 'bad-h1' for h1_color",
+                "Unknown theme color 'bad-heading' for heading_color",
+                "Unknown theme color 'bad-code' for code_color",
+                "Unknown theme color 'bad-line-number' for line_number_color",
+                "Unknown syntax theme 'not-a-theme'",
+            ]
+        );
+    }
+
+    #[test]
+    fn startup_warnings_can_be_drained() {
+        let mut cfg = Config::default();
+        cfg.theme.heading_color = "not-a-color".into();
+        let mut app = App::new(cfg);
+
+        let warnings = app.take_startup_warnings();
+
+        assert_eq!(
+            warnings,
+            ["Unknown theme color 'not-a-color' for heading_color"]
+        );
+        assert!(app.startup_warnings.is_empty());
+    }
+
+    #[test]
+    fn failed_open_restores_standalone_document() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            Some(PathBuf::from("/n/A.md")),
+            "A".into(),
+            Some(PathBuf::from("/n")),
+        );
+        app.begin_open_load();
+        app.set_error("missing".into());
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.content.as_deref(), Some("A"));
+        assert_eq!(app.current_path(), Some(&PathBuf::from("/n/A.md")));
+    }
+
+    #[test]
+    fn failed_history_load_does_not_move_history_cursor() {
+        let mut app = app_with_history(&["A", "B"]);
+        let (pos, _, scroll) = app.history_target(NavDir::Back).unwrap();
+        app.begin_history_load(pos, scroll);
+        app.set_error("missing".into());
+        assert_eq!(app.history_pos, Some(1));
+        assert_eq!(app.content.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn successful_history_load_commits_without_appending() {
+        let mut app = app_with_history(&["A", "B"]);
+        app.history[0].scroll = 7;
+        let (pos, path, scroll) = app.history_target(NavDir::Back).unwrap();
+        app.begin_history_load(pos, scroll);
+        app.set_content(Some(path), "A reloaded".into(), Some(PathBuf::from("/n")));
+        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.history_pos, Some(0));
+        assert_eq!(app.scroll, 7);
+    }
+
+    #[test]
+    fn link_click_uses_visual_row_and_cjk_cells() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            None,
+            "熊熊 [target](file.md)".to_string(),
+            Some(PathBuf::from("/tmp")),
+        );
+        let parsed = app.parse_current();
+        let layout =
+            crate::display::DisplayLayout::build(&parsed.lines, 20, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 20, 4));
+        let row = app
+            .display_map
+            .as_ref()
+            .unwrap()
+            .row_for_logical(0, 3)
+            .unwrap();
+        let terminal_row = row.saturating_sub(app.scroll) as u16;
+        assert_eq!(app.link_at_terminal(7, terminal_row), Some(0));
+    }
+
+    #[test]
+    fn link_click_requires_an_occupied_display_cell() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            None,
+            "[\u{301}](file.md)".to_string(),
+            Some(PathBuf::from("/tmp")),
+        );
+        let parsed = app.parse_current();
+        let layout =
+            crate::display::DisplayLayout::build(&parsed.lines, 10, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 10, 2));
+        assert_eq!(app.link_at_terminal(0, 0), None);
+    }
+
+    #[test]
+    fn goto_bottom_uses_wrapped_visual_rows() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "abcdefghij".to_string(), None);
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 4, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 4, 2));
+        app.goto_bottom(2);
+        assert_eq!(app.scroll, 2);
+    }
+
+    #[test]
+    fn search_jumps_to_matching_wrapped_visual_row() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "prefix target".to_string(), None);
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 7, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 7, 2));
+        app.start_search(SearchDirection::Forward);
+        for ch in "target".chars() {
+            app.search_input_push(ch);
+        }
+        app.confirm_search();
+        assert_eq!(app.scroll, 1);
+    }
+
+    #[test]
+    fn search_lowercase_expansion_uses_original_character_offset() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "İtarget".to_string(), None);
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 2, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 2, 2));
+        app.start_search(SearchDirection::Forward);
+        for ch in "target".chars() {
+            app.search_input_push(ch);
+        }
+        app.confirm_search();
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn link_selection_scrolls_to_wrapped_visual_row() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            None,
+            "prefix [target](file.md)".to_string(),
+            Some(PathBuf::from("/tmp")),
+        );
+        let parsed = app.parse_current();
+        let layout = crate::display::DisplayLayout::build(&parsed.lines, 7, false, Color::DarkGray);
+        app.set_display_map(layout.map().clone(), Rect::new(0, 0, 7, 1));
+        app.cycle_link(1, 1);
+        assert_eq!(app.scroll, 1);
+    }
+
+    #[test]
+    fn scroll_can_exceed_u16_max() {
+        let mut app = App::new(Config::default());
+        app.scroll = 70_000usize;
+        assert_eq!(app.scroll, 70_000usize);
     }
 
     #[test]
@@ -1100,23 +1585,47 @@ mod tests {
         assert_eq!(app.history.len(), 3);
         assert_eq!(app.history_pos, Some(2));
 
-        let target = app.nav_step(NavDir::Back).expect("expected back target");
-        assert_eq!(target.0, PathBuf::from("/n/B.md"));
-        assert_eq!(target.1, 10);
-        assert_eq!(app.history_pos, Some(1));
+        let target = app
+            .history_target(NavDir::Back)
+            .expect("expected back target");
+        assert_eq!(target.0, 1);
+        assert_eq!(target.1, PathBuf::from("/n/B.md"));
+        assert_eq!(target.2, 10);
+        assert_eq!(app.history_pos, Some(2));
         assert_eq!(app.history[2].scroll, app.scroll);
-
-        let target = app.nav_step(NavDir::Back).expect("expected back target");
-        assert_eq!(target.0, PathBuf::from("/n/A.md"));
-        assert_eq!(target.1, 5);
-        assert_eq!(app.history_pos, Some(0));
-
-        assert!(app.nav_step(NavDir::Back).is_none());
+        app.begin_history_load(target.0, target.2);
+        app.set_content(
+            Some(target.1),
+            "content B reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        assert_eq!(app.history_pos, Some(1));
 
         let target = app
-            .nav_step(NavDir::Forward)
+            .history_target(NavDir::Back)
+            .expect("expected back target");
+        assert_eq!(target.1, PathBuf::from("/n/A.md"));
+        assert_eq!(target.2, 5);
+        app.begin_history_load(target.0, target.2);
+        app.set_content(
+            Some(target.1),
+            "content A reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        assert_eq!(app.history_pos, Some(0));
+
+        assert!(app.history_target(NavDir::Back).is_none());
+
+        let target = app
+            .history_target(NavDir::Forward)
             .expect("expected forward target");
-        assert_eq!(target.0, PathBuf::from("/n/B.md"));
+        assert_eq!(target.1, PathBuf::from("/n/B.md"));
+        app.begin_history_load(target.0, target.2);
+        app.set_content(
+            Some(target.1),
+            "content B reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
         assert_eq!(app.history_pos, Some(1));
     }
 
@@ -1130,9 +1639,17 @@ mod tests {
                 Some(PathBuf::from("/n")),
             );
         }
-        app.nav_step(NavDir::Back);
-        app.nav_step(NavDir::Back);
+        for _ in 0..2 {
+            let (target_pos, path, target_scroll) = app.history_target(NavDir::Back).unwrap();
+            app.begin_history_load(target_pos, target_scroll);
+            app.set_content(
+                Some(path),
+                "reloaded".to_string(),
+                Some(PathBuf::from("/n")),
+            );
+        }
         assert_eq!(app.history_pos, Some(0));
+        app.begin_open_load();
         app.set_content(
             Some(PathBuf::from("/n/D.md")),
             "D".to_string(),
@@ -1141,27 +1658,6 @@ mod tests {
         assert_eq!(app.history.len(), 2);
         assert_eq!(app.history[1].path, PathBuf::from("/n/D.md"));
         assert_eq!(app.history_pos, Some(1));
-    }
-
-    #[test]
-    fn test_history_skip_when_suppressed() {
-        let mut app = App::new(Config::default());
-        app.set_content(
-            Some(PathBuf::from("/n/A.md")),
-            "A".to_string(),
-            Some(PathBuf::from("/n")),
-        );
-        app.suppress_history_push = true;
-        app.pending_scroll = Some(7);
-        app.set_content(
-            Some(PathBuf::from("/n/A.md")),
-            "A again".to_string(),
-            Some(PathBuf::from("/n")),
-        );
-        assert_eq!(app.history.len(), 1);
-        assert_eq!(app.scroll, 7);
-        assert!(app.pending_scroll.is_none());
-        assert!(!app.suppress_history_push);
     }
 
     #[test]
@@ -1266,7 +1762,7 @@ mod tests {
         assert_eq!(app.scroll, 2); // 1-indexed → row 2
         app.goto_line(99); // clamps to last
         let total = app.parse_current().lines.len();
-        assert_eq!(app.scroll as usize, total - 1);
+        assert_eq!(app.scroll, total - 1);
         app.goto_line(0); // 0 → line 1
         assert_eq!(app.scroll, 0);
     }
@@ -1277,7 +1773,7 @@ mod tests {
         app.set_content(None, "a\nb\nc\nd\ne\nf".to_string(), None);
         let total = app.parse_current().lines.len();
         app.goto_bottom(2);
-        assert_eq!(app.scroll as usize, total.saturating_sub(2));
+        assert_eq!(app.scroll, total.saturating_sub(2));
     }
 
     #[test]
@@ -1293,14 +1789,14 @@ mod tests {
         app.half_page_up(100); // saturate at top
         assert_eq!(app.scroll, 0);
         app.half_page_down(10_000); // clamp to last
-        let total = app.parse_current().lines.len() as u16;
+        let total = app.parse_current().lines.len();
         assert_eq!(app.scroll, total.saturating_sub(1));
     }
 
     #[test]
     fn test_jumps_in_loading_state_are_noops() {
         let mut app = App::new(Config::default());
-        app.set_loading();
+        app.begin_open_load();
         app.scroll = 7;
         app.tree_cursor = 3;
         app.goto_line(1);
@@ -1404,7 +1900,7 @@ mod tests {
                     .contains("third")
             })
             .unwrap();
-        assert_eq!(app.scroll as usize, third_idx);
+        assert_eq!(app.scroll, third_idx);
     }
 
     // --- Line prompt edge ---
@@ -1449,11 +1945,11 @@ mod tests {
         // Link is around row 10. With viewport=3, scroll should jump down so
         // the link is visible.
         let result = app.parse_current();
-        let link_line = result.links[0].line as u16;
+        let link_line = result.links[0].line;
         assert!(app.scroll <= link_line && link_line < app.scroll + 3);
     }
 
-    // --- current_link / selected_node / set_error / set_loading ---
+    // --- current_link / selected_node / transactional loading ---
 
     #[test]
     fn test_current_link_returns_selected() {
@@ -1511,17 +2007,68 @@ mod tests {
     }
 
     #[test]
-    fn test_set_loading_clears_content() {
+    fn test_begin_open_load_preserves_content() {
         let mut app = App::new(Config::default());
         app.set_content(None, "x".to_string(), None);
         app.load_error = Some("prev".to_string());
-        app.set_loading();
+        app.begin_open_load();
         assert_eq!(app.state, AppState::Loading);
-        assert!(app.content.is_none());
+        assert_eq!(app.content.as_deref(), Some("x"));
         assert!(app.load_error.is_none());
     }
 
     // --- reload_content ---
+
+    #[test]
+    fn reload_during_pending_open_preserves_loading_and_rollback() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("/n/A.md");
+        app.set_content(
+            Some(path.clone()),
+            "A".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        let cached = app.parse_current();
+
+        app.begin_open_load();
+        assert!(app.reload_content(path, "A refreshed".to_string()));
+
+        assert_eq!(app.state, AppState::Loading);
+        assert_eq!(app.content.as_deref(), Some("A refreshed"));
+        let refreshed = app.parse_current();
+        assert!(!Rc::ptr_eq(&cached, &refreshed));
+
+        app.set_error("missing".to_string());
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.content.as_deref(), Some("A refreshed"));
+        assert_eq!(app.current_path(), Some(&PathBuf::from("/n/A.md")));
+    }
+
+    #[test]
+    fn reload_during_pending_history_preserves_loading_and_commit() {
+        let mut app = app_with_history(&["A", "B"]);
+        let current_path = app.current_path().unwrap().clone();
+        let cached = app.parse_current();
+        let (target_pos, target_path, target_scroll) = app.history_target(NavDir::Back).unwrap();
+
+        app.begin_history_load(target_pos, target_scroll);
+        assert!(app.reload_content(current_path, "B refreshed".to_string()));
+
+        assert_eq!(app.state, AppState::Loading);
+        assert_eq!(app.content.as_deref(), Some("B refreshed"));
+        let refreshed = app.parse_current();
+        assert!(!Rc::ptr_eq(&cached, &refreshed));
+
+        app.set_content(
+            Some(target_path),
+            "A reloaded".to_string(),
+            Some(PathBuf::from("/n")),
+        );
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.history_pos, Some(0));
+        assert_eq!(app.history.len(), 2);
+        assert_eq!(app.content.as_deref(), Some("A reloaded"));
+    }
 
     #[test]
     fn test_reload_content_replaces_in_place() {
