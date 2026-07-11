@@ -223,13 +223,13 @@ impl App {
         self.pending_images.remove(path);
     }
 
-    pub fn install_decoded_image(&mut self, path: PathBuf, image: image::DynamicImage) {
+    pub fn install_decoded_image(&mut self, path: PathBuf, image: image::DynamicImage) -> bool {
         self.install_decoded_image_with(path, image, |picker, image| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 picker.new_resize_protocol(image)
             }))
             .map_err(|_| "image protocol creation panicked".to_string())
-        });
+        })
     }
 
     fn install_decoded_image_with<F>(
@@ -237,15 +237,16 @@ impl App {
         path: PathBuf,
         image: image::DynamicImage,
         create_protocol: F,
-    ) where
+    ) -> bool
+    where
         F: FnOnce(&Picker, image::DynamicImage) -> Result<StatefulProtocol, String>,
     {
         self.pending_images.remove(&path);
         let Some(picker) = self.picker.as_ref() else {
-            return;
+            return false;
         };
         let Ok(protocol) = create_protocol(picker, image) else {
-            return;
+            return false;
         };
 
         let target_len_before_insert = if self.image_cache.contains_key(&path) {
@@ -265,6 +266,7 @@ impl App {
             self.image_cache.remove(&evicted);
         }
         self.image_cache.insert(path, protocol);
+        true
     }
 
     pub fn take_startup_warnings(&mut self) -> Vec<String> {
@@ -1093,8 +1095,10 @@ mod tests {
         app.queue_image_decode(completed.clone());
         let _ = app.take_image_requests();
 
-        app.install_decoded_image(completed.clone(), image::DynamicImage::new_rgba8(1, 1));
+        let installed =
+            app.install_decoded_image(completed.clone(), image::DynamicImage::new_rgba8(1, 1));
 
+        assert!(installed);
         assert_eq!(app.image_cache.len(), 32);
         assert!(app.image_cache.contains_key(&completed));
         assert!(!app.pending_images.contains(&completed));
@@ -1107,8 +1111,10 @@ mod tests {
         app.queue_image_decode(path.clone());
         let _ = app.take_image_requests();
 
-        app.install_decoded_image(path.clone(), image::DynamicImage::new_rgba8(1, 1));
+        let installed =
+            app.install_decoded_image(path.clone(), image::DynamicImage::new_rgba8(1, 1));
 
+        assert!(!installed);
         assert!(!app.pending_images.contains(&path));
         assert!(!app.image_cache.contains_key(&path));
         assert!(app.load_error.is_none());
@@ -1122,12 +1128,13 @@ mod tests {
         app.queue_image_decode(path.clone());
         let _ = app.take_image_requests();
 
-        app.install_decoded_image_with(
+        let installed = app.install_decoded_image_with(
             path.clone(),
             image::DynamicImage::new_rgba8(1, 1),
             |_picker, _image| Err("protocol failed".to_string()),
         );
 
+        assert!(!installed);
         assert!(!app.pending_images.contains(&path));
         assert!(!app.image_cache.contains_key(&path));
         assert!(app.load_error.is_none());

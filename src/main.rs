@@ -129,23 +129,26 @@ fn run(
     let mut needs_redraw = true;
     while app.running {
         while let Ok(msg) = rx.try_recv() {
-            match msg {
+            let message_needs_redraw = match msg {
                 AppMsg::Content { path, content } => {
                     let base_dir = path.parent().map(|p| p.to_path_buf());
                     app.set_content(Some(path.clone()), content, base_dir);
                     if let Some(w) = file_watcher.as_deref_mut() {
                         w.watch(&path);
                     }
+                    true
                 }
                 AppMsg::Reload { path, content } => {
                     app.reload_content(path, content);
+                    true
                 }
-                AppMsg::Error(e) => app.set_error(e),
-                AppMsg::ImageDecoded { path, result } => {
-                    handle_image_decoded(app, path, result);
+                AppMsg::Error(e) => {
+                    app.set_error(e);
+                    true
                 }
-            }
-            needs_redraw = true;
+                AppMsg::ImageDecoded { path, result } => handle_image_decoded(app, path, result),
+            };
+            needs_redraw |= message_needs_redraw;
         }
 
         if needs_redraw {
@@ -489,10 +492,17 @@ where
     }
 }
 
-fn handle_image_decoded(app: &mut App, path: PathBuf, result: Result<image::DynamicImage, String>) {
+fn handle_image_decoded(
+    app: &mut App,
+    path: PathBuf,
+    result: Result<image::DynamicImage, String>,
+) -> bool {
     match result {
         Ok(image) => app.install_decoded_image(path, image),
-        Err(_) => app.image_decode_failed(&path),
+        Err(_) => {
+            app.image_decode_failed(&path);
+            false
+        }
     }
 }
 
@@ -536,10 +546,54 @@ mod tests {
         app.queue_image_decode(path.clone());
         let _ = app.take_image_requests();
 
-        handle_image_decoded(&mut app, path.clone(), Err("decode failed".into()));
+        let needs_redraw =
+            handle_image_decoded(&mut app, path.clone(), Err("decode failed".into()));
 
+        assert!(!needs_redraw);
         assert!(!app.pending_images.contains(&path));
         assert!(!app.image_cache.contains_key(&path));
+        assert!(app.take_image_requests().is_empty());
+        assert!(app.load_error.is_none());
+    }
+
+    #[test]
+    fn missing_picker_completion_clears_pending_without_redraw_or_requeue() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("no-picker.png");
+        app.queue_image_decode(path.clone());
+        let _ = app.take_image_requests();
+
+        let needs_redraw = handle_image_decoded(
+            &mut app,
+            path.clone(),
+            Ok(image::DynamicImage::new_rgba8(1, 1)),
+        );
+
+        assert!(!needs_redraw);
+        assert!(!app.pending_images.contains(&path));
+        assert!(!app.image_cache.contains_key(&path));
+        assert!(app.take_image_requests().is_empty());
+        assert!(app.load_error.is_none());
+    }
+
+    #[test]
+    fn installed_image_completion_requests_redraw() {
+        let mut app = App::new(Config::default());
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        let path = PathBuf::from("installed.png");
+        app.queue_image_decode(path.clone());
+        let _ = app.take_image_requests();
+
+        let needs_redraw = handle_image_decoded(
+            &mut app,
+            path.clone(),
+            Ok(image::DynamicImage::new_rgba8(1, 1)),
+        );
+
+        assert!(needs_redraw);
+        assert!(!app.pending_images.contains(&path));
+        assert!(app.image_cache.contains_key(&path));
+        assert!(app.take_image_requests().is_empty());
         assert!(app.load_error.is_none());
     }
 
