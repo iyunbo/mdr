@@ -1,12 +1,12 @@
 //! Live-reload watcher: when the file the user is viewing changes on disk,
-//! re-read it and ship a `LoadMsg::Reload` to the main loop.
+//! re-read it and ship an `AppMsg::Reload` to the main loop.
 //!
 //! macOS/FSEvents (and most other backends) work at directory granularity,
 //! so we watch the parent directory and filter events by the active file
 //! path. The active path is stored behind a mutex shared with the notify
 //! handler thread.
 
-use crate::LoadMsg;
+use crate::AppMsg;
 use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::{Path, PathBuf};
@@ -20,7 +20,7 @@ pub struct FileWatcher {
 }
 
 impl FileWatcher {
-    pub fn new(tx: mpsc::Sender<LoadMsg>) -> notify::Result<Self> {
+    pub fn new(tx: mpsc::Sender<AppMsg>) -> notify::Result<Self> {
         let target: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
         let target_for_handler = Arc::clone(&target);
         let inner = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -38,7 +38,7 @@ impl FileWatcher {
                 let Ok(content) = std::fs::read_to_string(&path) else {
                     return;
                 };
-                let _ = tx.send(LoadMsg::Reload { path, content });
+                let _ = tx.send(AppMsg::Reload { path, content });
                 return;
             }
         })?;

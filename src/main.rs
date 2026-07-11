@@ -29,10 +29,20 @@ struct Cli {
     path: Option<PathBuf>,
 }
 
-pub enum LoadMsg {
-    Content { path: PathBuf, content: String },
-    Reload { path: PathBuf, content: String },
+pub enum AppMsg {
+    Content {
+        path: PathBuf,
+        content: String,
+    },
+    Reload {
+        path: PathBuf,
+        content: String,
+    },
     Error(String),
+    ImageDecoded {
+        path: PathBuf,
+        result: Result<image::DynamicImage, String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -87,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let (tx, rx) = mpsc::channel::<LoadMsg>();
+    let (tx, rx) = mpsc::channel::<AppMsg>();
     let mut file_watcher = watcher::FileWatcher::new(tx.clone()).ok();
     if let (Some(w), Some(p)) = (file_watcher.as_mut(), app.current_path()) {
         w.watch(p);
@@ -112,31 +122,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
-    tx: mpsc::Sender<LoadMsg>,
-    rx: mpsc::Receiver<LoadMsg>,
+    tx: mpsc::Sender<AppMsg>,
+    rx: mpsc::Receiver<AppMsg>,
     mut file_watcher: Option<&mut watcher::FileWatcher>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut needs_redraw = true;
     while app.running {
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                LoadMsg::Content { path, content } => {
+                AppMsg::Content { path, content } => {
                     let base_dir = path.parent().map(|p| p.to_path_buf());
                     app.set_content(Some(path.clone()), content, base_dir);
                     if let Some(w) = file_watcher.as_deref_mut() {
                         w.watch(&path);
                     }
                 }
-                LoadMsg::Reload { path, content } => {
+                AppMsg::Reload { path, content } => {
                     app.reload_content(path, content);
                 }
-                LoadMsg::Error(e) => app.set_error(e),
+                AppMsg::Error(e) => app.set_error(e),
+                AppMsg::ImageDecoded { path, result } => {
+                    handle_image_decoded(app, path, result);
+                }
             }
             needs_redraw = true;
         }
 
         if needs_redraw {
             terminal.draw(|frame| ui::draw(frame, app))?;
+            dispatch_image_requests(app, &tx);
             needs_redraw = false;
         }
 
@@ -160,7 +174,7 @@ fn run(
     Ok(())
 }
 
-fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<LoadMsg>) {
+fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<AppMsg>) {
     if app.state == AppState::Loading {
         return;
     }
@@ -192,7 +206,7 @@ fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<LoadMsg>) {
     }
 }
 
-fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<LoadMsg>, term_height: u16) {
+fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<AppMsg>, term_height: u16) {
     // Search input mode captures all keys.
     if app.search_input.is_some() {
         match key.code {
@@ -282,7 +296,7 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<LoadMsg>, term_hei
 fn dispatch(
     app: &mut App,
     action: Action,
-    tx: &mpsc::Sender<LoadMsg>,
+    tx: &mpsc::Sender<AppMsg>,
     count: usize,
     half_page: usize,
     page: usize,
@@ -323,7 +337,7 @@ fn dispatch(
     }
 }
 
-fn nav_step(app: &mut App, tx: &mpsc::Sender<LoadMsg>, dir: NavDir) {
+fn nav_step(app: &mut App, tx: &mpsc::Sender<AppMsg>, dir: NavDir) {
     match app.history_target(dir) {
         Some((target_pos, path, target_scroll)) => {
             spawn_load_path(
@@ -352,7 +366,7 @@ fn repeat<F: FnMut()>(count: usize, mut f: F) {
     }
 }
 
-fn activate_selected(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
+fn activate_selected(app: &mut App, tx: &mpsc::Sender<AppMsg>) {
     let Some(node) = app.selected_node() else {
         return;
     };
@@ -369,7 +383,7 @@ fn activate_selected(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
     }
 }
 
-fn activate_link(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
+fn activate_link(app: &mut App, tx: &mpsc::Sender<AppMsg>) {
     let Some(link) = app.current_link() else {
         return;
     };
@@ -380,7 +394,7 @@ fn activate_link(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
                 return;
             }
             // Existence is verified by the async read; failure surfaces via
-            // LoadMsg::Error → status bar.
+            // AppMsg::Error → status bar.
             spawn_load_path(app, tx, path, LoadIntent::Open);
         }
         LinkTarget::Url(url) => match open_url(&url) {
@@ -405,7 +419,7 @@ fn open_url(url: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-fn spawn_load_path(app: &mut App, tx: &mpsc::Sender<LoadMsg>, path: PathBuf, intent: LoadIntent) {
+fn spawn_load_path(app: &mut App, tx: &mpsc::Sender<AppMsg>, path: PathBuf, intent: LoadIntent) {
     let tx = tx.clone();
     let path_for_msg = path.clone();
     match intent {
@@ -417,21 +431,21 @@ fn spawn_load_path(app: &mut App, tx: &mpsc::Sender<LoadMsg>, path: PathBuf, int
     }
     tokio::spawn(async move {
         let msg = match fs::read_file_async(path).await {
-            Ok(content) => LoadMsg::Content {
+            Ok(content) => AppMsg::Content {
                 path: path_for_msg,
                 content,
             },
-            Err(e) => LoadMsg::Error(e.to_string()),
+            Err(e) => AppMsg::Error(e.to_string()),
         };
         let _ = tx.send(msg);
     });
 }
 
-fn start_direct_file_load(app: &mut App, tx: &mpsc::Sender<LoadMsg>, path: PathBuf) {
+fn start_direct_file_load(app: &mut App, tx: &mpsc::Sender<AppMsg>, path: PathBuf) {
     spawn_load_path(app, tx, path, LoadIntent::Open);
 }
 
-fn spawn_load(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
+fn spawn_load(app: &mut App, tx: &mpsc::Sender<AppMsg>) {
     let Some(node) = app.selected_node().cloned() else {
         return;
     };
@@ -440,6 +454,46 @@ fn spawn_load(app: &mut App, tx: &mpsc::Sender<LoadMsg>) {
     };
     let path = path.clone();
     spawn_load_path(app, tx, path, LoadIntent::Open);
+}
+
+async fn decode_image(path: PathBuf) -> Result<image::DynamicImage, String> {
+    tokio::task::spawn_blocking(move || {
+        let reader = image::ImageReader::open(&path).map_err(|error| error.to_string())?;
+        let reader = reader
+            .with_guessed_format()
+            .map_err(|error| error.to_string())?;
+        reader.decode().map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn spawn_image_decode(tx: &mpsc::Sender<AppMsg>, path: PathBuf) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let result = decode_image(path.clone()).await;
+        let _ = tx.send(AppMsg::ImageDecoded { path, result });
+    });
+}
+
+fn dispatch_image_requests(app: &mut App, tx: &mpsc::Sender<AppMsg>) {
+    dispatch_image_requests_with(app, |path| spawn_image_decode(tx, path));
+}
+
+fn dispatch_image_requests_with<F>(app: &mut App, mut spawn: F)
+where
+    F: FnMut(PathBuf),
+{
+    for path in app.take_image_requests() {
+        spawn(path);
+    }
+}
+
+fn handle_image_decoded(app: &mut App, path: PathBuf, result: Result<image::DynamicImage, String>) {
+    match result {
+        Ok(image) => app.install_decoded_image(path, image),
+        Err(_) => app.image_decode_failed(&path),
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +505,58 @@ mod tests {
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decode_image_reads_valid_file_off_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one-pixel.png");
+        image::DynamicImage::new_rgba8(1, 1).save(&path).unwrap();
+
+        let decoded = decode_image(path).await.unwrap();
+
+        assert_eq!((decoded.width(), decoded.height()), (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decode_image_rejects_missing_and_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.png");
+        let invalid = dir.path().join("invalid.png");
+        stdfs::write(&invalid, b"not an image").unwrap();
+
+        assert!(decode_image(missing).await.is_err());
+        assert!(decode_image(invalid).await.is_err());
+    }
+
+    #[test]
+    fn failed_image_completion_clears_pending_without_document_error() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("missing.png");
+        app.queue_image_decode(path.clone());
+        let _ = app.take_image_requests();
+
+        handle_image_decoded(&mut app, path.clone(), Err("decode failed".into()));
+
+        assert!(!app.pending_images.contains(&path));
+        assert!(!app.image_cache.contains_key(&path));
+        assert!(app.load_error.is_none());
+    }
+
+    #[test]
+    fn request_dispatch_drains_each_deduped_path_once() {
+        let mut app = App::new(Config::default());
+        let first = PathBuf::from("first.png");
+        let second = PathBuf::from("second.png");
+        app.queue_image_decode(first.clone());
+        app.queue_image_decode(first.clone());
+        app.queue_image_decode(second.clone());
+        let mut spawned = Vec::new();
+
+        dispatch_image_requests_with(&mut app, |path| spawned.push(path));
+        dispatch_image_requests_with(&mut app, |path| spawned.push(path));
+
+        assert_eq!(spawned, vec![first, second]);
     }
 
     #[test]
@@ -551,7 +657,7 @@ mod tests {
 
         assert_eq!(app.state, AppState::Loading);
         let msg = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let LoadMsg::Content {
+        let AppMsg::Content {
             path: loaded_path,
             content,
         } = msg

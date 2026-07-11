@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 const HISTORY_CAP: usize = 100;
+const IMAGE_CACHE_CAP: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchDirection {
@@ -214,20 +215,56 @@ impl App {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "drained by the Task 3 main-loop integration")
-    )]
     pub fn take_image_requests(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.image_requests)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the Task 3 decode completion path")
-    )]
     pub fn image_decode_failed(&mut self, path: &Path) {
         self.pending_images.remove(path);
+    }
+
+    pub fn install_decoded_image(&mut self, path: PathBuf, image: image::DynamicImage) {
+        self.install_decoded_image_with(path, image, |picker, image| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                picker.new_resize_protocol(image)
+            }))
+            .map_err(|_| "image protocol creation panicked".to_string())
+        });
+    }
+
+    fn install_decoded_image_with<F>(
+        &mut self,
+        path: PathBuf,
+        image: image::DynamicImage,
+        create_protocol: F,
+    ) where
+        F: FnOnce(&Picker, image::DynamicImage) -> Result<StatefulProtocol, String>,
+    {
+        self.pending_images.remove(&path);
+        let Some(picker) = self.picker.as_ref() else {
+            return;
+        };
+        let Ok(protocol) = create_protocol(picker, image) else {
+            return;
+        };
+
+        let target_len_before_insert = if self.image_cache.contains_key(&path) {
+            IMAGE_CACHE_CAP
+        } else {
+            IMAGE_CACHE_CAP - 1
+        };
+        while self.image_cache.len() > target_len_before_insert {
+            let Some(evicted) = self
+                .image_cache
+                .keys()
+                .find(|cached| *cached != &path)
+                .cloned()
+            else {
+                break;
+            };
+            self.image_cache.remove(&evicted);
+        }
+        self.image_cache.insert(path, protocol);
     }
 
     pub fn take_startup_warnings(&mut self) -> Vec<String> {
@@ -653,8 +690,7 @@ impl App {
         };
         self.state = AppState::Viewing;
         // Note: image_cache is NOT cleared — keep decoded images so Back/Forward
-        // through history doesn't redecode. Capacity is bounded inside the
-        // renderer (see preview::render_images).
+        // through history doesn't redecode. Completion keeps it at capacity.
         self.selected_link = None;
         self.invalidate_parse_cache();
         if let Some(p) = path
@@ -1013,6 +1049,10 @@ mod tests {
     use ratatui::style::Color;
     use std::fs as stdfs;
 
+    fn test_protocol() -> StatefulProtocol {
+        Picker::halfblocks().new_resize_protocol(image::DynamicImage::new_rgba8(1, 1))
+    }
+
     #[test]
     fn missing_image_is_queued_once_without_decoding_in_draw() {
         let mut app = App::new(Config::default());
@@ -1037,6 +1077,60 @@ mod tests {
         app.queue_image_decode(path.clone());
 
         assert_eq!(app.take_image_requests(), vec![path]);
+    }
+
+    #[test]
+    fn successful_image_install_caps_cache_and_keeps_completed_entry() {
+        let mut app = App::new(Config::default());
+        app.picker = Some(Picker::halfblocks());
+        for index in 0..32 {
+            app.image_cache.insert(
+                PathBuf::from(format!("cached-{index}.png")),
+                test_protocol(),
+            );
+        }
+        let completed = PathBuf::from("completed.png");
+        app.queue_image_decode(completed.clone());
+        let _ = app.take_image_requests();
+
+        app.install_decoded_image(completed.clone(), image::DynamicImage::new_rgba8(1, 1));
+
+        assert_eq!(app.image_cache.len(), 32);
+        assert!(app.image_cache.contains_key(&completed));
+        assert!(!app.pending_images.contains(&completed));
+    }
+
+    #[test]
+    fn missing_picker_clears_pending_without_installing_or_error() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("no-picker.png");
+        app.queue_image_decode(path.clone());
+        let _ = app.take_image_requests();
+
+        app.install_decoded_image(path.clone(), image::DynamicImage::new_rgba8(1, 1));
+
+        assert!(!app.pending_images.contains(&path));
+        assert!(!app.image_cache.contains_key(&path));
+        assert!(app.load_error.is_none());
+    }
+
+    #[test]
+    fn protocol_creation_failure_clears_pending_without_installing_or_error() {
+        let mut app = App::new(Config::default());
+        app.picker = Some(Picker::halfblocks());
+        let path = PathBuf::from("protocol-failure.png");
+        app.queue_image_decode(path.clone());
+        let _ = app.take_image_requests();
+
+        app.install_decoded_image_with(
+            path.clone(),
+            image::DynamicImage::new_rgba8(1, 1),
+            |_picker, _image| Err("protocol failed".to_string()),
+        );
+
+        assert!(!app.pending_images.contains(&path));
+        assert!(!app.image_cache.contains_key(&path));
+        assert!(app.load_error.is_none());
     }
 
     fn make_app_with_tree(tree: FileNode) -> App {
