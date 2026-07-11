@@ -25,6 +25,7 @@ pub struct PreviewParams<'a> {
 pub struct RenderedPreview {
     pub body_area: Rect,
     pub map: DisplayMap,
+    pub image_requests: Vec<PathBuf>,
 }
 
 pub fn render(
@@ -76,7 +77,7 @@ pub fn render(
     suppress_image_gutters(&mut visible, start, &layout, params.images);
     frame.render_widget(Paragraph::new(visible), body_area);
 
-    if let Some(picker) = picker
+    let image_requests = if let Some(picker) = picker
         && picker.protocol_type() == ratatui_image::picker::ProtocolType::Kitty
     {
         render_images(
@@ -85,15 +86,52 @@ pub fn render(
             params.images,
             params.scroll,
             layout.map(),
-            picker,
             image_cache,
         );
-    }
+        visible_image_requests(
+            body_area,
+            params.scroll,
+            layout.map(),
+            params.images,
+            image_cache,
+        )
+    } else {
+        Vec::new()
+    };
 
     RenderedPreview {
         body_area,
         map: layout.map().clone(),
+        image_requests,
     }
+}
+
+fn visible_image_requests(
+    body: Rect,
+    scroll: usize,
+    map: &DisplayMap,
+    images: &[ImageRef],
+    cache: &HashMap<PathBuf, StatefulProtocol>,
+) -> Vec<PathBuf> {
+    let viewport_end = scroll.saturating_add(body.height as usize);
+    images
+        .iter()
+        .filter_map(|image| {
+            if cache.contains_key(&image.path) {
+                return None;
+            }
+            let start = map.row_for_logical(image.line_offset, 0)?;
+            let last_logical = image
+                .line_offset
+                .saturating_add(image.height as usize)
+                .saturating_sub(1);
+            let end = map
+                .row_for_logical(last_logical, 0)
+                .unwrap_or(start)
+                .saturating_add(1);
+            (start < viewport_end && end > scroll).then(|| image.path.clone())
+        })
+        .collect()
 }
 
 fn suppress_image_gutters(
@@ -134,7 +172,6 @@ fn render_images(
     images: &[ImageRef],
     scroll: usize,
     map: &DisplayMap,
-    picker: &Picker,
     image_cache: &mut HashMap<PathBuf, StatefulProtocol>,
 ) {
     let scroll = i64::try_from(scroll).unwrap_or(i64::MAX);
@@ -166,15 +203,8 @@ fn render_images(
             continue;
         }
 
-        let state = match image_cache.get_mut(&img.path) {
-            Some(s) => s,
-            None => {
-                let Some(loaded) = load_image(picker, &img.path) else {
-                    continue;
-                };
-                evict_if_full(image_cache, &img.path);
-                image_cache.entry(img.path.clone()).or_insert(loaded)
-            }
+        let Some(state) = image_cache.get_mut(&img.path) else {
+            continue;
         };
         frame.render_stateful_widget(StatefulImage::new(), rect, state);
     }
@@ -222,31 +252,90 @@ fn highlight_range(line: &Line<'static>, col_start: usize, col_end: usize) -> Li
     Line::from(out)
 }
 
-/// Cap on decoded images held in memory across browsing sessions. Images
-/// are dropped from the cache only when this is exceeded — drops are
-/// arbitrary (HashMap iteration order), which is acceptable since the goal
-/// is bounding memory, not optimizing reuse.
-const IMAGE_CACHE_CAP: usize = 32;
-
-fn evict_if_full(cache: &mut HashMap<PathBuf, StatefulProtocol>, keep: &PathBuf) {
-    if cache.len() < IMAGE_CACHE_CAP {
-        return;
-    }
-    let victim = cache.keys().find(|k| *k != keep).cloned();
-    if let Some(k) = victim {
-        cache.remove(&k);
-    }
-}
-
-fn load_image(picker: &Picker, path: &PathBuf) -> Option<StatefulProtocol> {
-    let img = image::ImageReader::open(path).ok()?.decode().ok()?;
-    Some(picker.new_resize_protocol(img))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn preview_returns_visible_missing_image_paths() {
+        let path = PathBuf::from("/tmp/missing.png");
+        let lines = vec![Line::from("[image]")];
+        let layout = crate::display::DisplayLayout::build(&lines, 10, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path: path.clone(),
+            line_offset: 0,
+            height: 1,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 10, 2),
+            0,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert_eq!(requests, vec![path]);
+    }
+
+    #[test]
+    fn preview_requests_only_missing_images_intersecting_the_viewport() {
+        let lines = vec![Line::from("0"), Line::from("1"), Line::from("2")];
+        let layout = crate::display::DisplayLayout::build(&lines, 10, false, Color::DarkGray);
+        let spanning_path = PathBuf::from("spanning.png");
+        let below_path = PathBuf::from("below.png");
+        let cached_path = PathBuf::from("cached.png");
+        let images = vec![
+            ImageRef {
+                path: spanning_path.clone(),
+                line_offset: 0,
+                height: 2,
+            },
+            ImageRef {
+                path: below_path,
+                line_offset: 2,
+                height: 1,
+            },
+            ImageRef {
+                path: cached_path.clone(),
+                line_offset: 1,
+                height: 1,
+            },
+        ];
+        let mut cache = HashMap::new();
+        cache.insert(
+            cached_path,
+            Picker::halfblocks().new_resize_protocol(image::DynamicImage::new_rgba8(1, 1)),
+        );
+
+        let requests =
+            visible_image_requests(Rect::new(0, 0, 10, 1), 1, layout.map(), &images, &cache);
+
+        assert_eq!(requests, vec![spanning_path]);
+    }
+
+    #[test]
+    fn visible_image_request_bounds_saturate_for_large_scroll_values() {
+        let path = PathBuf::from("small.png");
+        let lines = vec![Line::from("image")];
+        let layout = crate::display::DisplayLayout::build(&lines, 10, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 1,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 10, u16::MAX),
+            usize::MAX,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
 
     #[test]
     fn wraps_long_preview_lines_instead_of_truncating() {

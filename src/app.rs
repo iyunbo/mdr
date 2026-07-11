@@ -8,8 +8,7 @@ use crate::wikilink;
 use ratatui::layout::Rect;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -102,6 +101,8 @@ pub struct App {
     pub startup_warnings: Vec<String>,
     pub picker: Option<Picker>,
     pub image_cache: HashMap<PathBuf, StatefulProtocol>,
+    pub image_requests: Vec<PathBuf>,
+    pub pending_images: HashSet<PathBuf>,
     /// Body area of the preview pane from the last frame, used to map mouse
     /// click coordinates to (line, col). `None` until a viewing frame has been
     /// rendered.
@@ -202,7 +203,31 @@ impl App {
             startup_warnings,
             picker: None,
             image_cache: HashMap::new(),
+            image_requests: Vec::new(),
+            pending_images: HashSet::new(),
         }
+    }
+
+    pub fn queue_image_decode(&mut self, path: PathBuf) {
+        if !self.image_cache.contains_key(&path) && self.pending_images.insert(path.clone()) {
+            self.image_requests.push(path);
+        }
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "drained by the Task 3 main-loop integration")
+    )]
+    pub fn take_image_requests(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.image_requests)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the Task 3 decode completion path")
+    )]
+    pub fn image_decode_failed(&mut self, path: &Path) {
+        self.pending_images.remove(path);
     }
 
     pub fn take_startup_warnings(&mut self) -> Vec<String> {
@@ -987,6 +1012,32 @@ mod tests {
     use super::*;
     use ratatui::style::Color;
     use std::fs as stdfs;
+
+    #[test]
+    fn missing_image_is_queued_once_without_decoding_in_draw() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("/tmp/not-read-during-draw.png");
+
+        app.queue_image_decode(path.clone());
+        app.queue_image_decode(path.clone());
+
+        assert_eq!(app.take_image_requests(), vec![path.clone()]);
+        assert!(app.take_image_requests().is_empty());
+        assert!(app.pending_images.contains(&path));
+    }
+
+    #[test]
+    fn failed_image_decode_can_be_queued_again() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("/tmp/retry-image.png");
+
+        app.queue_image_decode(path.clone());
+        assert_eq!(app.take_image_requests(), vec![path.clone()]);
+        app.image_decode_failed(&path);
+        app.queue_image_decode(path.clone());
+
+        assert_eq!(app.take_image_requests(), vec![path]);
+    }
 
     fn make_app_with_tree(tree: FileNode) -> App {
         let mut app = App::new(Config::default());

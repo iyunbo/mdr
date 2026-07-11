@@ -90,6 +90,9 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         &mut app.image_cache,
     );
     app.set_display_map(rendered.map, rendered.body_area);
+    for path in rendered.image_requests {
+        app.queue_image_decode(path);
+    }
 }
 
 fn draw_loading(frame: &mut Frame, area: Rect) {
