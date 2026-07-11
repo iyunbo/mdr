@@ -1,5 +1,7 @@
 # mdr — Markdown Reader: Design Spec
 
+> **Historical learning artifact:** This document records the original 2026-04-10 build path. It is not the current implementation tracker; use the dated quality-improvement spec and plans for current work.
+
 **Date:** 2026-04-10  
 **Project:** Build Rust from scratch — TUI Markdown Reader  
 **Goal:** Learn Rust core concepts through a polished, daily-usable CLI tool
