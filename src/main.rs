@@ -16,6 +16,7 @@ use crossterm::event::{
     MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
+use error::AppError;
 use keys::Action;
 use markdown::LinkTarget;
 use std::io::stdout;
@@ -27,6 +28,12 @@ use std::time::Duration;
 #[command(name = "mdr", version, about = "A terminal markdown reader")]
 struct Cli {
     path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+enum Startup {
+    File(PathBuf),
+    Directory(PathBuf),
 }
 
 pub enum AppMsg {
@@ -60,9 +67,45 @@ fn combine_startup_warnings(app: &mut App, mut warnings: Vec<String>) -> Vec<Str
     warnings
 }
 
+fn classify_startup(cli: &Cli) -> Result<Startup, AppError> {
+    classify_startup_with(cli, std::env::current_dir)
+}
+
+fn classify_startup_with<F>(cli: &Cli, current_dir: F) -> Result<Startup, AppError>
+where
+    F: FnOnce() -> std::io::Result<PathBuf>,
+{
+    let path = match &cli.path {
+        Some(path) => path.clone(),
+        None => current_dir()?,
+    };
+    if path.is_file() {
+        Ok(Startup::File(path))
+    } else if path.is_dir() {
+        Ok(Startup::Directory(path))
+    } else {
+        Err(AppError::MissingPath(path))
+    }
+}
+
+fn prepare_startup(app: &mut App, startup: Startup) -> Result<Option<PathBuf>, AppError> {
+    match startup {
+        Startup::File(path) => Ok(Some(path)),
+        Startup::Directory(path) => {
+            app.tree = Some(fs::walk_dir(&path)?);
+            app.state = AppState::Browsing;
+            Ok(None)
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    run_cli(Cli::parse()).await
+}
+
+async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let startup = classify_startup(&cli)?;
     let config::LoadedConfig { config, warnings } = config::load();
     let mut app = App::new(config);
     let startup_warnings = combine_startup_warnings(&mut app, warnings);
@@ -70,32 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{warning}");
     }
 
-    let startup_file = match cli.path {
-        Some(ref path) if path.is_file() => Some(path.clone()),
-        Some(ref path) if path.is_dir() => match fs::walk_dir(path) {
-            Ok(tree) => {
-                app.tree = Some(tree);
-                app.state = AppState::Browsing;
-                None
-            }
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                return Ok(());
-            }
-        },
-        Some(ref path) => {
-            eprintln!("Path does not exist: {}", path.display());
-            return Ok(());
-        }
-        None => {
-            let cwd = std::env::current_dir()?;
-            if let Ok(tree) = fs::walk_dir(&cwd) {
-                app.tree = Some(tree);
-            }
-            app.state = AppState::Browsing;
-            None
-        }
-    };
+    let startup_file = prepare_startup(&mut app, startup)?;
 
     let (tx, rx) = mpsc::channel::<AppMsg>();
     let mut file_watcher = watcher::FileWatcher::new(tx.clone()).ok();
@@ -104,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut terminal = ratatui::init();
     app.picker = ratatui_image::picker::Picker::from_query_stdio().ok();
+    let mut initial_load_pending = startup_file.is_some();
     if let Some(path) = startup_file {
         start_direct_file_load(&mut app, &tx, path);
     }
@@ -111,7 +130,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if mouse_enabled {
         let _ = execute!(stdout(), EnableMouseCapture);
     }
-    let result = run(&mut terminal, &mut app, tx, rx, file_watcher.as_mut());
+    let result = run(
+        &mut terminal,
+        &mut app,
+        tx,
+        rx,
+        file_watcher.as_mut(),
+        &mut initial_load_pending,
+    );
     if mouse_enabled {
         let _ = execute!(stdout(), DisableMouseCapture);
     }
@@ -125,29 +151,13 @@ fn run(
     tx: mpsc::Sender<AppMsg>,
     rx: mpsc::Receiver<AppMsg>,
     mut file_watcher: Option<&mut watcher::FileWatcher>,
+    initial_load_pending: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut needs_redraw = true;
     while app.running {
         while let Ok(msg) = rx.try_recv() {
-            let message_needs_redraw = match msg {
-                AppMsg::Content { path, content } => {
-                    let base_dir = path.parent().map(|p| p.to_path_buf());
-                    app.set_content(Some(path.clone()), content, base_dir);
-                    if let Some(w) = file_watcher.as_deref_mut() {
-                        w.watch(&path);
-                    }
-                    true
-                }
-                AppMsg::Reload { path, content } => {
-                    app.reload_content(path, content);
-                    true
-                }
-                AppMsg::Error(e) => {
-                    app.set_error(e);
-                    true
-                }
-                AppMsg::ImageDecoded { path, result } => handle_image_decoded(app, path, result),
-            };
+            let message_needs_redraw =
+                handle_app_msg(app, msg, initial_load_pending, file_watcher.as_deref_mut())?;
             needs_redraw |= message_needs_redraw;
         }
 
@@ -175,6 +185,35 @@ fn run(
         }
     }
     Ok(())
+}
+
+fn handle_app_msg(
+    app: &mut App,
+    msg: AppMsg,
+    initial_load_pending: &mut bool,
+    file_watcher: Option<&mut watcher::FileWatcher>,
+) -> Result<bool, AppError> {
+    match msg {
+        AppMsg::Content { path, content } => {
+            let base_dir = path.parent().map(|p| p.to_path_buf());
+            app.set_content(Some(path.clone()), content, base_dir);
+            if let Some(watcher) = file_watcher {
+                watcher.watch(&path);
+            }
+            *initial_load_pending = false;
+            Ok(true)
+        }
+        AppMsg::Reload { path, content } => {
+            app.reload_content(path, content);
+            Ok(true)
+        }
+        AppMsg::Error(error) if *initial_load_pending => Err(AppError::Other(error)),
+        AppMsg::Error(error) => {
+            app.set_error(error);
+            Ok(true)
+        }
+        AppMsg::ImageDecoded { path, result } => Ok(handle_image_decoded(app, path, result)),
+    }
 }
 
 fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<AppMsg>) {
@@ -629,6 +668,138 @@ mod tests {
             ]
         );
         assert_eq!(app.status_message.as_deref(), Some("Config parse error"));
+    }
+
+    #[test]
+    fn missing_cli_path_is_an_error() {
+        let path = PathBuf::from("/definitely/missing/mdr-task-1.md");
+        let cli = Cli {
+            path: Some(path.clone()),
+        };
+
+        let err = classify_startup(&cli).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Path does not exist: {}", path.display())
+        );
+    }
+
+    #[test]
+    fn existing_file_is_classified_for_async_loading() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+
+        let startup = classify_startup(&Cli {
+            path: Some(file.path().to_path_buf()),
+        })
+        .unwrap();
+
+        assert!(matches!(startup, Startup::File(path) if path == file.path()));
+    }
+
+    #[test]
+    fn existing_directory_is_classified_for_browsing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let startup = classify_startup(&Cli {
+            path: Some(dir.path().to_path_buf()),
+        })
+        .unwrap();
+
+        assert!(matches!(startup, Startup::Directory(path) if path == dir.path()));
+    }
+
+    #[test]
+    fn current_directory_failure_is_propagated() {
+        let cli = Cli { path: None };
+
+        let err = classify_startup_with(&cli, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cwd unavailable",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "IO error: cwd unavailable");
+    }
+
+    #[test]
+    fn directory_walk_failure_is_propagated() {
+        let mut app = App::new(Config::default());
+        let missing = PathBuf::from("/definitely/missing/mdr-directory");
+
+        let err = prepare_startup(&mut app, Startup::Directory(missing)).unwrap_err();
+
+        assert!(err.to_string().contains("is not a directory"));
+    }
+
+    #[test]
+    fn initial_file_error_is_returned_from_message_boundary() {
+        let mut app = App::new(Config::default());
+        app.begin_open_load();
+        let mut initial_load_pending = true;
+
+        let err = handle_app_msg(
+            &mut app,
+            AppMsg::Error("initial read failed".into()),
+            &mut initial_load_pending,
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "initial read failed");
+    }
+
+    #[test]
+    fn later_file_error_remains_transactional_status_error() {
+        let mut app = App::new(Config::default());
+        let path = PathBuf::from("/tmp/current.md");
+        app.set_content(
+            Some(path.clone()),
+            "preserved".into(),
+            Some(PathBuf::from("/tmp")),
+        );
+        app.begin_open_load();
+        let mut initial_load_pending = false;
+
+        let needs_redraw = handle_app_msg(
+            &mut app,
+            AppMsg::Error("later read failed".into()),
+            &mut initial_load_pending,
+            None,
+        )
+        .unwrap();
+
+        assert!(needs_redraw);
+        assert_eq!(app.state, AppState::Viewing);
+        assert_eq!(app.content.as_deref(), Some("preserved"));
+        assert_eq!(app.current_path(), Some(&path));
+        assert_eq!(app.load_error.as_deref(), Some("later read failed"));
+    }
+
+    #[test]
+    fn initial_content_marks_startup_load_complete() {
+        let mut app = App::new(Config::default());
+        app.begin_open_load();
+        let mut initial_load_pending = true;
+        let path = PathBuf::from("/tmp/initial.md");
+
+        let needs_redraw = handle_app_msg(
+            &mut app,
+            AppMsg::Content {
+                path: path.clone(),
+                content: "loaded".into(),
+            },
+            &mut initial_load_pending,
+            None,
+        )
+        .unwrap();
+
+        assert!(needs_redraw);
+        assert!(!initial_load_pending);
+        assert_eq!(app.current_path(), Some(&path));
+        assert_eq!(app.content.as_deref(), Some("loaded"));
     }
 
     #[test]
