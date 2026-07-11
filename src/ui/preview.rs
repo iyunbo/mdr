@@ -113,6 +113,9 @@ fn visible_image_requests(
     images: &[ImageRef],
     cache: &HashMap<PathBuf, StatefulProtocol>,
 ) -> Vec<PathBuf> {
+    if body.width == 0 || body.height == 0 {
+        return Vec::new();
+    }
     let viewport_end = scroll.saturating_add(body.height as usize);
     images
         .iter()
@@ -121,14 +124,7 @@ fn visible_image_requests(
                 return None;
             }
             let start = map.row_for_logical(image.line_offset, 0)?;
-            let last_logical = image
-                .line_offset
-                .saturating_add(image.height as usize)
-                .saturating_sub(1);
-            let end = map
-                .row_for_logical(last_logical, 0)
-                .unwrap_or(start)
-                .saturating_add(1);
+            let end = start.saturating_add(usize::from(image.height));
             (start < viewport_end && end > scroll).then(|| image.path.clone())
         })
         .collect()
@@ -329,6 +325,73 @@ mod tests {
         let requests = visible_image_requests(
             Rect::new(0, 0, 10, u16::MAX),
             usize::MAX,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn does_not_request_wrapped_image_after_render_rectangle_leaves_viewport() {
+        let path = PathBuf::from("wrapped-placeholder.png");
+        let lines = vec![Line::from("abcdefghij"), Line::from("")];
+        let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 2,
+        }];
+
+        assert_eq!(layout.map().row_for_logical(1, 0), Some(3));
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 4, 1),
+            2,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn does_not_request_images_for_zero_height_body() {
+        let path = PathBuf::from("zero-height.png");
+        let lines = vec![Line::from("0"), Line::from("1")];
+        let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 2,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 4, 0),
+            1,
+            layout.map(),
+            &images,
+            &HashMap::new(),
+        );
+
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn does_not_request_images_for_zero_width_body() {
+        let path = PathBuf::from("zero-width.png");
+        let lines = vec![Line::from("image")];
+        let layout = crate::display::DisplayLayout::build(&lines, 4, false, Color::DarkGray);
+        let images = vec![ImageRef {
+            path,
+            line_offset: 0,
+            height: 1,
+        }];
+
+        let requests = visible_image_requests(
+            Rect::new(0, 0, 0, 1),
+            0,
             layout.map(),
             &images,
             &HashMap::new(),
