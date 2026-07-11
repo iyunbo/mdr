@@ -120,6 +120,7 @@ struct TableBuf {
     in_head: bool,
     current_row: Vec<Vec<Span<'static>>>,
     current_cell: Vec<Span<'static>>,
+    quote_depth: usize,
 }
 
 fn push_style(stack: &mut Vec<Style>, current: &mut Style, next: Style) {
@@ -149,6 +150,9 @@ fn push_pending_quote_prefix(
     spans: &mut Vec<Span<'static>>,
     table: &mut Option<TableBuf>,
 ) {
+    if table.is_some() {
+        return;
+    }
     if let Some(prefix) = take_quote_prefix(depth, pending) {
         push_span(prefix, spans, table);
     }
@@ -156,6 +160,41 @@ fn push_pending_quote_prefix(
 
 fn quote_prefix_chars(depth: usize) -> usize {
     "│ ".chars().count() * depth
+}
+
+fn push_html(
+    raw: &str,
+    depth: usize,
+    pending: &mut bool,
+    spans: &mut Vec<Span<'static>>,
+    table: &mut Option<TableBuf>,
+    lines: &mut Vec<Line<'static>>,
+) {
+    let style = Style::default().fg(Color::DarkGray);
+    if depth == 0 || table.is_some() || !raw.contains('\n') {
+        push_pending_quote_prefix(depth, pending, spans, table);
+        push_span(Span::styled(raw.to_string(), style), spans, table);
+        return;
+    }
+
+    for segment in raw.split_inclusive('\n') {
+        let (content, has_newline) = match segment.strip_suffix('\n') {
+            Some(content) => (content, true),
+            None => (segment, false),
+        };
+        if !content.is_empty() {
+            push_pending_quote_prefix(depth, pending, spans, table);
+            push_span(Span::styled(content.to_string(), style), spans, table);
+        }
+        if has_newline {
+            if spans.is_empty() {
+                lines.push(Line::default());
+            } else {
+                lines.push(Line::from(std::mem::take(spans)));
+            }
+            *pending = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -282,6 +321,7 @@ pub fn parse_full_with(
                 if !spans.is_empty() {
                     lines.push(Line::from(std::mem::take(&mut spans)));
                 }
+                quote_prefix_pending = quote_depth > 0;
                 list_stack.push(start);
             }
             Event::End(TagEnd::List(_)) => {
@@ -292,6 +332,7 @@ pub fn parse_full_with(
                 if list_stack.is_empty() {
                     lines.push(Line::default());
                 }
+                quote_prefix_pending = quote_depth > 0;
             }
             Event::Start(Tag::Item) => {
                 if !spans.is_empty() {
@@ -363,7 +404,10 @@ pub fn parse_full_with(
             }
             Event::Start(Tag::Table(_)) => {
                 flush_block(&mut spans, &mut lines);
-                table = Some(TableBuf::default());
+                table = Some(TableBuf {
+                    quote_depth,
+                    ..TableBuf::default()
+                });
             }
             Event::Start(Tag::TableHead) => {
                 if let Some(t) = table.as_mut() {
@@ -465,16 +509,13 @@ pub fn parse_full_with(
                 quote_prefix_pending = quote_depth > 0;
             }
             Event::Html(raw) | Event::InlineHtml(raw) => {
-                push_pending_quote_prefix(
+                push_html(
+                    &raw,
                     quote_depth,
                     &mut quote_prefix_pending,
                     &mut spans,
                     &mut table,
-                );
-                push_span(
-                    Span::styled(raw.to_string(), Style::default().fg(Color::DarkGray)),
-                    &mut spans,
-                    &mut table,
+                    &mut lines,
                 );
             }
             Event::FootnoteReference(name) => {
@@ -522,6 +563,7 @@ pub fn parse_full_with(
                 if let Some(buf) = table.take() {
                     render_table(buf, &mut lines);
                 }
+                quote_prefix_pending = quote_depth > 0;
             }
             Event::End(TagEnd::TableHead) => {
                 if let Some(t) = table.as_mut() {
@@ -894,17 +936,45 @@ fn render_table(buf: TableBuf, lines: &mut Vec<Line<'static>>) {
     }
 
     let sep_style = Style::default().fg(Color::DarkGray);
+    let quote_depth = buf.quote_depth;
 
-    lines.push(border_row(&widths, sep_style, '┌', '┬', '┐'));
+    push_table_line(
+        border_row(&widths, sep_style, '┌', '┬', '┐'),
+        quote_depth,
+        lines,
+    );
     if !buf.head.is_empty() {
-        lines.push(render_row(&buf.head, &widths, col_count, sep_style));
-        lines.push(border_row(&widths, sep_style, '├', '┼', '┤'));
+        push_table_line(
+            render_row(&buf.head, &widths, col_count, sep_style),
+            quote_depth,
+            lines,
+        );
+        push_table_line(
+            border_row(&widths, sep_style, '├', '┼', '┤'),
+            quote_depth,
+            lines,
+        );
     }
     for row in &buf.body {
-        lines.push(render_row(row, &widths, col_count, sep_style));
+        push_table_line(
+            render_row(row, &widths, col_count, sep_style),
+            quote_depth,
+            lines,
+        );
     }
-    lines.push(border_row(&widths, sep_style, '└', '┴', '┘'));
+    push_table_line(
+        border_row(&widths, sep_style, '└', '┴', '┘'),
+        quote_depth,
+        lines,
+    );
     lines.push(Line::default());
+}
+
+fn push_table_line(mut line: Line<'static>, quote_depth: usize, lines: &mut Vec<Line<'static>>) {
+    if quote_depth > 0 {
+        line.spans.insert(0, quote_prefix_span(quote_depth));
+    }
+    lines.push(line);
 }
 
 fn render_row(
@@ -1610,6 +1680,68 @@ mod tests {
     }
 
     #[test]
+    fn nested_quoted_list_prefixes_the_first_child() {
+        let result = parse_full("> - parent\n>   - first child\n>   - second child\n");
+        let rendered: Vec<String> = result
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rendered.iter().any(|line| line == "│ • parent"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| line == "│   • first child"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| line == "│   • second child"),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn quoted_table_prefixes_rows_without_changing_cells_or_widths() {
+        let plain = parse_full("| A | B |\n|---|---|\n| x | yy |\n| zzz | q |\n");
+        let quoted = parse_full("> | A | B |\n> |---|---|\n> | x | yy |\n> | zzz | q |\n");
+        let visible = |result: &ParseResult| -> Vec<String> {
+            result
+                .lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        let plain_rows = visible(&plain);
+        let quoted_rows = visible(&quoted);
+
+        assert_eq!(quoted_rows.len(), plain_rows.len(), "{quoted_rows:?}");
+        for (quoted, plain) in quoted_rows.iter().zip(&plain_rows) {
+            assert_eq!(quoted.strip_prefix("│ "), Some(plain.as_str()));
+        }
+        for cell in ["A", "B", "x", "yy", "zzz", "q"] {
+            let span = quoted
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.as_ref() == cell)
+                .unwrap_or_else(|| panic!("expected unchanged table cell {cell:?}"));
+            assert!(!span.content.contains('│'));
+        }
+    }
+
+    #[test]
     fn quoted_inline_code_has_a_prefix() {
         let result = parse_full("> `code`\n");
         let rendered: Vec<String> = result
@@ -1711,6 +1843,43 @@ mod tests {
                 .unwrap_or_else(|| panic!("expected visible HTML span {html:?}"));
             assert_eq!(span.style.fg, Some(Color::DarkGray));
         }
+    }
+
+    #[test]
+    fn multiline_raw_html_prefixes_every_visible_quoted_line() {
+        let raw = "<section>\nalpha\nbeta\n</section>\n";
+        let plain = parse_full(raw);
+        let quoted = parse_full("> <section>\n> alpha\n> beta\n> </section>\n");
+        let quoted_rows: Vec<String> = quoted
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .filter(|line: &String| !line.is_empty())
+            .collect();
+
+        assert_eq!(
+            quoted_rows,
+            ["│ <section>", "│ alpha", "│ beta", "│ </section>",]
+        );
+        let unprefixed = quoted_rows
+            .iter()
+            .map(|line| line.strip_prefix("│ ").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(flatten_text(&plain.lines).contains(&unprefixed));
+        assert!(
+            quoted
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| span.content.as_ref() != "│ ")
+                .all(|span| span.style.fg == Some(Color::DarkGray))
+        );
     }
 
     #[test]
