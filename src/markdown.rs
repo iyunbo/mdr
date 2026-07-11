@@ -131,6 +131,33 @@ fn pop_style(stack: &mut Vec<Style>, current: &mut Style) {
     *current = stack.pop().unwrap_or_default();
 }
 
+fn quote_prefix_span(depth: usize) -> Span<'static> {
+    Span::styled("│ ".repeat(depth), Style::default().fg(Color::DarkGray))
+}
+
+fn take_quote_prefix(depth: usize, pending: &mut bool) -> Option<Span<'static>> {
+    if depth == 0 || !*pending {
+        return None;
+    }
+    *pending = false;
+    Some(quote_prefix_span(depth))
+}
+
+fn push_pending_quote_prefix(
+    depth: usize,
+    pending: &mut bool,
+    spans: &mut Vec<Span<'static>>,
+    table: &mut Option<TableBuf>,
+) {
+    if let Some(prefix) = take_quote_prefix(depth, pending) {
+        push_span(prefix, spans, table);
+    }
+}
+
+fn quote_prefix_chars(depth: usize) -> usize {
+    "│ ".chars().count() * depth
+}
+
 #[cfg(test)]
 pub fn parse_with_config(content: &str, config: &RenderConfig) -> Vec<Line<'static>> {
     parse_full_with(content, config, None).lines
@@ -167,23 +194,19 @@ pub fn parse_full_with(
     for event in parser {
         match event {
             Event::Start(Tag::Link { dest_url, .. }) => {
-                if quote_depth > 0 && quote_prefix_pending {
-                    push_span(
-                        Span::styled(
-                            "│ ".repeat(quote_depth),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                        &mut spans,
-                        &mut table,
-                    );
-                    quote_prefix_pending = false;
-                }
+                push_pending_quote_prefix(
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                );
                 // `record: false` inside tables — col offsets there index the
                 // cell buffer, not the line.
                 current_link = Some(PendingLink {
                     dest: dest_url.to_string(),
                     line_at_start: lines.len(),
                     col_start: current_line_chars(&spans),
+                    continuation_col_start: 0,
                     record: table.is_none(),
                 });
                 let link_style = current_style
@@ -208,6 +231,7 @@ pub fn parse_full_with(
             Event::End(TagEnd::Image) => {
                 if let Some(img) = current_image.take() {
                     flush_block(&mut spans, &mut lines);
+                    quote_prefix_pending = quote_depth > 0;
                     let resolved = resolve_image_path(&img.dest, base_dir);
                     let height = config.image_height.max(1);
                     let line_offset = lines.len();
@@ -224,10 +248,16 @@ pub fn parse_full_with(
                         img.alt.clone()
                     };
                     let placeholder_text = format!("[image: {}]", alt_label);
-                    lines.push(Line::from(Span::styled(
+                    let mut placeholder = Vec::new();
+                    if let Some(prefix) = take_quote_prefix(quote_depth, &mut quote_prefix_pending)
+                    {
+                        placeholder.push(prefix);
+                    }
+                    placeholder.push(Span::styled(
                         placeholder_text,
                         Style::default().fg(Color::DarkGray),
-                    )));
+                    ));
+                    lines.push(Line::from(placeholder));
                     for _ in 1..height {
                         lines.push(Line::default());
                     }
@@ -239,6 +269,7 @@ pub fn parse_full_with(
                             height,
                         });
                     }
+                    quote_prefix_pending = quote_depth > 0;
                 }
             }
             Event::Start(Tag::Heading { level, .. }) => {
@@ -265,7 +296,14 @@ pub fn parse_full_with(
             Event::Start(Tag::Item) => {
                 if !spans.is_empty() {
                     lines.push(Line::from(std::mem::take(&mut spans)));
+                    quote_prefix_pending = quote_depth > 0;
                 }
+                push_pending_quote_prefix(
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                );
                 let depth = list_stack.len().saturating_sub(1);
                 let indent: String = " ".repeat(depth * 2);
                 let bullet = match list_stack.last_mut() {
@@ -281,17 +319,28 @@ pub fn parse_full_with(
                 }
                 spans.push(Span::styled(bullet, Style::default().fg(Color::White)));
             }
-            Event::End(TagEnd::Item) if !spans.is_empty() => {
-                lines.push(Line::from(std::mem::take(&mut spans)));
+            Event::End(TagEnd::Item) => {
+                if !spans.is_empty() {
+                    lines.push(Line::from(std::mem::take(&mut spans)));
+                }
+                quote_prefix_pending = quote_depth > 0;
             }
-            Event::TaskListMarker(done) => push_span(
-                Span::styled(
-                    if done { "[x] " } else { "[ ] " },
-                    Style::default().fg(Color::DarkGray),
-                ),
-                &mut spans,
-                &mut table,
-            ),
+            Event::TaskListMarker(done) => {
+                push_pending_quote_prefix(
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                );
+                push_span(
+                    Span::styled(
+                        if done { "[x] " } else { "[ ] " },
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    &mut spans,
+                    &mut table,
+                );
+            }
             Event::Start(Tag::BlockQuote(_)) => {
                 quote_depth += 1;
                 quote_prefix_pending = true;
@@ -324,11 +373,16 @@ pub fn parse_full_with(
             Event::Start(Tag::TableRow) | Event::Start(Tag::TableCell) => {}
             Event::Start(Tag::CodeBlock(kind)) => {
                 flush_block(&mut spans, &mut lines);
+                quote_prefix_pending = quote_depth > 0;
                 let lang = match kind {
                     CodeBlockKind::Fenced(s) if !s.is_empty() => Some(s.to_string()),
                     _ => None,
                 };
-                let mut top: Vec<Span<'static>> = vec![Span::styled("┌─", code_border_style)];
+                let mut top: Vec<Span<'static>> = Vec::new();
+                if let Some(prefix) = take_quote_prefix(quote_depth, &mut quote_prefix_pending) {
+                    top.push(prefix);
+                }
+                top.push(Span::styled("┌─", code_border_style));
                 if let Some(ref l) = lang {
                     top.push(Span::styled(
                         format!("  {}", l),
@@ -346,13 +400,20 @@ pub fn parse_full_with(
                     code_lang.as_deref(),
                     config,
                     code_border_style,
+                    quote_depth,
                     &mut lines,
                 );
-                lines.push(Line::from(Span::styled("└─", code_border_style)));
+                let mut bottom = Vec::new();
+                if quote_depth > 0 {
+                    bottom.push(quote_prefix_span(quote_depth));
+                }
+                bottom.push(Span::styled("└─", code_border_style));
+                lines.push(Line::from(bottom));
                 lines.push(Line::default());
                 code_lang = None;
                 code_buffer.clear();
                 in_code_block = false;
+                quote_prefix_pending = quote_depth > 0;
             }
             Event::Text(text) if current_image.is_some() => {
                 if let Some(img) = current_image.as_mut() {
@@ -363,17 +424,12 @@ pub fn parse_full_with(
                 code_buffer.push_str(&text);
             }
             Event::Text(text) => {
-                if quote_depth > 0 && quote_prefix_pending {
-                    push_span(
-                        Span::styled(
-                            "│ ".repeat(quote_depth),
-                            Style::default().fg(Color::DarkGray),
-                        ),
-                        &mut spans,
-                        &mut table,
-                    );
-                    quote_prefix_pending = false;
-                }
+                push_pending_quote_prefix(
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                );
                 push_span(
                     Span::styled(text.to_string(), current_style),
                     &mut spans,
@@ -381,6 +437,12 @@ pub fn parse_full_with(
                 );
             }
             Event::Code(text) => {
+                push_pending_quote_prefix(
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                );
                 push_span(
                     Span::styled(text.to_string(), Style::default().fg(config.code_color)),
                     &mut spans,
@@ -389,22 +451,45 @@ pub fn parse_full_with(
             }
             Event::Rule => {
                 flush_block(&mut spans, &mut lines);
-                lines.push(Line::from(Span::styled(
+                quote_prefix_pending = quote_depth > 0;
+                let mut rule = Vec::new();
+                if let Some(prefix) = take_quote_prefix(quote_depth, &mut quote_prefix_pending) {
+                    rule.push(prefix);
+                }
+                rule.push(Span::styled(
                     "────────────────",
                     Style::default().fg(Color::DarkGray),
-                )));
+                ));
+                lines.push(Line::from(rule));
                 lines.push(Line::default());
+                quote_prefix_pending = quote_depth > 0;
             }
-            Event::Html(raw) | Event::InlineHtml(raw) => push_span(
-                Span::styled(raw.to_string(), Style::default().fg(Color::DarkGray)),
-                &mut spans,
-                &mut table,
-            ),
-            Event::FootnoteReference(name) => push_span(
-                Span::styled(format!("[^{name}]"), Style::default().fg(Color::Cyan)),
-                &mut spans,
-                &mut table,
-            ),
+            Event::Html(raw) | Event::InlineHtml(raw) => {
+                push_pending_quote_prefix(
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                );
+                push_span(
+                    Span::styled(raw.to_string(), Style::default().fg(Color::DarkGray)),
+                    &mut spans,
+                    &mut table,
+                );
+            }
+            Event::FootnoteReference(name) => {
+                push_pending_quote_prefix(
+                    quote_depth,
+                    &mut quote_prefix_pending,
+                    &mut spans,
+                    &mut table,
+                );
+                push_span(
+                    Span::styled(format!("[^{name}]"), Style::default().fg(Color::Cyan)),
+                    &mut spans,
+                    &mut table,
+                );
+            }
             Event::End(TagEnd::Heading(_)) => {
                 let level = current_heading.take().unwrap_or(HeadingLevel::H1);
                 let text_len: usize = spans.iter().map(|s| s.content.chars().count()).sum();
@@ -464,6 +549,9 @@ pub fn parse_full_with(
                     lines.push(Line::from(std::mem::take(&mut spans)));
                 }
                 quote_prefix_pending = quote_depth > 0;
+                if let Some(link) = current_link.as_mut() {
+                    link.continuation_col_start = quote_prefix_chars(quote_depth);
+                }
             }
             _ => {}
         }
@@ -488,6 +576,7 @@ struct PendingLink {
     dest: String,
     line_at_start: usize,
     col_start: usize,
+    continuation_col_start: usize,
     record: bool,
 }
 
@@ -516,7 +605,10 @@ fn finalize_link(
         if col_end == 0 {
             return None;
         }
-        (0, col_end)
+        if col_end <= link.continuation_col_start {
+            return None;
+        }
+        (link.continuation_col_start, col_end)
     };
     let target = resolve_link_target(&link.dest, base_dir)?;
     Some(LinkRef {
@@ -589,6 +681,7 @@ fn emit_code_block(
     lang: Option<&str>,
     config: &RenderConfig,
     border_style: Style,
+    quote_depth: usize,
     lines: &mut Vec<Line<'static>>,
 ) {
     let code_style = Style::default().fg(config.code_color);
@@ -622,9 +715,17 @@ fn emit_code_block(
 
     for line_spans in body {
         if line_spans.is_empty() {
-            lines.push(Line::from(Span::styled("│", border_style)));
+            let mut row = Vec::new();
+            if quote_depth > 0 {
+                row.push(quote_prefix_span(quote_depth));
+            }
+            row.push(Span::styled("│", border_style));
+            lines.push(Line::from(row));
         } else {
             let mut row: Vec<Span<'static>> = Vec::with_capacity(line_spans.len() + 1);
+            if quote_depth > 0 {
+                row.push(quote_prefix_span(quote_depth));
+            }
             row.push(Span::styled("│ ", border_style));
             row.extend(line_spans);
             lines.push(Line::from(row));
@@ -970,6 +1071,35 @@ mod tests {
         assert_eq!(result.links[0].line, 0);
         assert_eq!(result.links[0].col_start, "│ ".chars().count());
         assert_eq!(result.links[0].col_end, "│ docs".chars().count());
+        assert_eq!(
+            result.links[0].target,
+            LinkTarget::Local(PathBuf::from("/notes/readme.md"))
+        );
+    }
+
+    #[test]
+    fn quoted_multiline_link_tail_offset_excludes_the_quote_prefix() {
+        let result = parse_full_with(
+            "> [foo\n> bar](readme.md)",
+            &RenderConfig::default(),
+            Some(Path::new("/notes")),
+        );
+        let rendered: Vec<String> = result
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert!(rendered.iter().any(|line| line == "│ foo"), "{rendered:?}");
+        assert!(rendered.iter().any(|line| line == "│ bar"), "{rendered:?}");
+        assert_eq!(result.links.len(), 1);
+        assert_eq!(result.links[0].line, 1);
+        assert_eq!(result.links[0].col_start, "│ ".chars().count());
+        assert_eq!(result.links[0].col_end, "│ bar".chars().count());
         assert_eq!(
             result.links[0].target,
             LinkTarget::Local(PathBuf::from("/notes/readme.md"))
@@ -1454,6 +1584,114 @@ mod tests {
             "{rendered:?}"
         );
         assert!(rendered.iter().any(|line| line == "│ last"), "{rendered:?}");
+    }
+
+    #[test]
+    fn quoted_task_list_prefix_precedes_bullet_and_marker() {
+        let result = parse_full("> - [x] done\n> - [ ] todo\n");
+        let rendered: Vec<String> = result
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert!(
+            rendered.iter().any(|line| line == "│ • [x] done"),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|line| line == "│ • [ ] todo"),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn quoted_inline_code_has_a_prefix() {
+        let result = parse_full("> `code`\n");
+        let rendered: Vec<String> = result
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+        assert!(rendered.iter().any(|line| line == "│ code"), "{rendered:?}");
+        let code = result
+            .lines
+            .iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content.as_ref() == "code")
+            .expect("expected quoted inline code span");
+        assert_eq!(code.style.fg, Some(Color::Yellow));
+    }
+
+    #[test]
+    fn quoted_non_text_inline_events_start_after_the_prefix() {
+        let footnote = parse_full("> [^note]\n\n[^note]: note\n");
+        assert!(
+            flatten_text(&footnote.lines).contains("│ [^note]"),
+            "got: {:?}",
+            flatten_text(&footnote.lines)
+        );
+
+        let html = parse_full("> <span>raw</span>\n");
+        assert!(
+            flatten_text(&html.lines).contains("│ <span>raw</span>"),
+            "got: {:?}",
+            flatten_text(&html.lines)
+        );
+    }
+
+    #[test]
+    fn quoted_block_outputs_keep_the_prefix_on_every_visible_row() {
+        let rule = parse_full("> ---\n");
+        assert!(
+            flatten_text(&rule.lines).contains("│ ────────────────"),
+            "got: {:?}",
+            flatten_text(&rule.lines)
+        );
+
+        let image = parse_full_with(
+            "> ![alt](pic.png)\n",
+            &RenderConfig {
+                image_height: 1,
+                ..RenderConfig::default()
+            },
+            Some(Path::new("/notes")),
+        );
+        assert!(
+            flatten_text(&image.lines).contains("│ [image: alt]"),
+            "got: {:?}",
+            flatten_text(&image.lines)
+        );
+
+        let code = parse_full("> ```text\n> one\n> two\n> ```\n");
+        let visible_code_rows: Vec<String> = code
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .filter(|line: &String| !line.is_empty())
+            .collect();
+        assert!(
+            visible_code_rows.len() >= 4,
+            "expected code borders and body rows, got {visible_code_rows:?}"
+        );
+        assert!(
+            visible_code_rows.iter().all(|line| line.starts_with("│ ")),
+            "{visible_code_rows:?}"
+        );
     }
 
     #[test]
