@@ -24,6 +24,7 @@ pub enum Action {
     PrevLink,
     NavBack,
     NavForward,
+    CopyMode,
 }
 
 impl Action {
@@ -48,6 +49,7 @@ impl Action {
         ("prev_link", Action::PrevLink),
         ("nav_back", Action::NavBack),
         ("nav_forward", Action::NavForward),
+        ("copy_mode", Action::CopyMode),
     ];
 }
 
@@ -135,6 +137,7 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "prev_link" => Some(Action::PrevLink),
         "nav_back" | "history_back" => Some(Action::NavBack),
         "nav_forward" | "history_forward" => Some(Action::NavForward),
+        "copy_mode" => Some(Action::CopyMode),
         _ => None,
     }
 }
@@ -328,6 +331,7 @@ mod tests {
                 ("prev_link", Action::PrevLink),
                 ("nav_back", Action::NavBack),
                 ("nav_forward", Action::NavForward),
+                ("copy_mode", Action::CopyMode),
             ]
         );
     }

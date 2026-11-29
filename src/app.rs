@@ -82,6 +82,7 @@ enum PendingLoad {
 pub struct App {
     pub running: bool,
     pub state: AppState,
+    pub copy_mode: bool,
     pub scroll: usize,
     pub content: Option<String>,
     pub file_name: Option<String>,
@@ -175,6 +176,7 @@ impl App {
         Self {
             running: true,
             state: AppState::default(),
+            copy_mode: false,
             scroll: 0,
             content: None,
             file_name: None,

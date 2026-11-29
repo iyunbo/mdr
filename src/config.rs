@@ -190,6 +190,7 @@ impl Default for Config {
                     "nav_forward".to_string(),
                     KeyBinding::Multiple(vec!["Ctrl+]".to_string(), "]".to_string()]),
                 ),
+                ("copy_mode".to_string(), KeyBinding::Single("v".to_string())),
             ]),
         }
     }

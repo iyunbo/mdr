@@ -79,6 +79,7 @@ fn render_preview(frame: &mut Frame, area: Rect, app: &mut App) {
         selected_link: app.selected_link,
         scroll: app.scroll,
         title: &title,
+        copy_mode: app.copy_mode,
         show_line_numbers: app.config.theme.show_line_numbers,
         line_number_color: color_from_str(&app.config.theme.line_number_color),
     };

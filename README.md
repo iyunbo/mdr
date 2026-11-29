@@ -62,11 +62,16 @@ mdr file.md          # open a file directly
 | `Ctrl+]` / `]`     | navigate forward through opened files (some terminals swallow `Ctrl+]` — `]` always works) |
 | `/` / `?`          | search forward / backward                     |
 | `n` / `N`          | repeat last search same / opposite direction  |
-| `Esc`              | cancel a `/`, `?` or `:` prompt               |
+| `v`                | toggle copy mode in an open document          |
+| `Esc`              | exit copy mode or cancel a `/`, `?` or `:` prompt |
 | `q`, `Ctrl+C`      | quit                                          |
 
-`Tab` / `Shift+Tab` cycles through links in the preview; `Enter` follows the
-highlighted link. A left mouse click on a link opens it directly. To copy text, use **Shift+drag** — most terminals perform native selection even while mouse capture is active. Anchors
+To copy text, press `v`, drag to select, then use your terminal's copy
+shortcut. Copy mode hides line numbers and lets the terminal handle the
+mouse. Press `Esc` or `v` to return to reading.
+
+Use `Tab` or `Shift+Tab` to cycle through links in the preview. Press `Enter`
+or click a link to open it. Anchors
 (`file.md#section`) strip to the file path. URLs are launched via the system
 browser (`open` on macOS, `xdg-open` on Linux). Obsidian wiki-links resolve
 by searching the loaded file tree for a matching `.md` filename
@@ -94,7 +99,7 @@ syntax_highlight = true          # default — set false to disable code-block h
 syntax_theme = "base16-ocean.dark"  # any syntect built-in theme name
 
 [ui]
-mouse = true             # default — set to false to keep terminal selection intact
+mouse = true             # default — enables mouse navigation while reading
 
 [keys]
 quit = "Q"               # string form
