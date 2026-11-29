@@ -12,8 +12,8 @@ mod wikilink;
 use app::{App, AppState, NavDir, SearchDirection};
 use clap::Parser;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
-    MouseButton, MouseEvent, MouseEventKind,
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use error::AppError;
@@ -165,7 +165,8 @@ fn run(
         while let Ok(msg) = rx.try_recv() {
             let message_needs_redraw =
                 handle_app_msg(app, msg, initial_load_pending, file_watcher.as_deref_mut())?;
-            needs_redraw |= message_needs_redraw;
+            // Keep the terminal's selection stable while the file or images update.
+            needs_redraw |= message_needs_redraw && !app.copy_mode;
         }
 
         if needs_redraw {
@@ -179,13 +180,20 @@ fn run(
         }
         let term_size = terminal.size().unwrap_or_default();
         match event::read()? {
-            Event::Key(key) => {
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let was_copying = app.copy_mode;
                 handle_key(app, key, &tx, term_size.height);
-                needs_redraw = true;
+                if app.config.ui.mouse && was_copying != app.copy_mode {
+                    if app.copy_mode {
+                        execute!(stdout(), DisableMouseCapture)?;
+                    } else {
+                        execute!(stdout(), EnableMouseCapture)?;
+                    }
+                }
+                needs_redraw |= !was_copying || !app.copy_mode;
             }
             Event::Mouse(m) => {
-                handle_mouse(app, m, &tx);
-                needs_redraw = true;
+                needs_redraw |= handle_mouse(app, m, &tx);
             }
             Event::Resize(_, _) => needs_redraw = true,
             _ => {}
@@ -223,17 +231,29 @@ fn handle_app_msg(
     }
 }
 
-fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<AppMsg>) {
+fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<AppMsg>) -> bool {
+    if app.copy_mode || m.modifiers.contains(KeyModifiers::SHIFT) {
+        return false;
+    }
+    if let Some(scroll) = &mut app.help_scroll {
+        match m.kind {
+            MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(1),
+            MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(1),
+            _ => return false,
+        }
+        return true;
+    }
     if app.state == AppState::Loading {
-        return;
+        return false;
     }
     match m.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if let Some(idx) = app.link_at_terminal(m.column, m.row) {
-                app.selected_link = Some(idx);
-                app.status_message = None;
-                activate_link(app, tx);
-            }
+            let Some(idx) = app.link_at_terminal(m.column, m.row) else {
+                return false;
+            };
+            app.selected_link = Some(idx);
+            app.status_message = None;
+            activate_link(app, tx);
         }
         MouseEventKind::ScrollDown => {
             app.status_message = None;
@@ -251,11 +271,45 @@ fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<AppMsg>) {
                 AppState::Loading => unreachable!(),
             }
         }
-        _ => {}
+        _ => return false,
     }
+    true
 }
 
 fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<AppMsg>, term_height: u16) {
+    let action = app
+        .keymap
+        .get(&keys::normalize_combo(key.code, key.modifiers))
+        .copied();
+    if app.copy_mode {
+        if key.kind == KeyEventKind::Press {
+            if key.code == KeyCode::Esc || action == Some(Action::CopyMode) {
+                app.copy_mode = false;
+            } else if action == Some(Action::Quit)
+                || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL)
+            {
+                app.quit();
+            }
+        }
+        return;
+    }
+    if let Some(scroll) = &mut app.help_scroll {
+        let page = usize::from(term_height.saturating_sub(2).max(1));
+        match key.code {
+            KeyCode::Esc => app.help_scroll = None,
+            KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(page),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(page),
+            KeyCode::Home => *scroll = 0,
+            KeyCode::End => *scroll = usize::MAX,
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => app.quit(),
+            _ if action == Some(Action::Quit) => app.quit(),
+            _ => {}
+        }
+        return;
+    }
+
     // Search input mode captures all keys.
     if app.search_input.is_some() {
         match key.code {
@@ -277,6 +331,11 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<AppMsg>, term_heig
             KeyCode::Char(c) => app.line_prompt_push(c),
             _ => {}
         }
+        return;
+    }
+
+    if action == Some(Action::Help) {
+        app.help_scroll = Some(0);
         return;
     }
 
@@ -309,21 +368,18 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<AppMsg>, term_heig
     }
 
     // First half of the `gg` chord — only when no other binding owns `g`.
-    if matches!(key.code, KeyCode::Char('g')) && key.modifiers == KeyModifiers::NONE {
-        let combo = keys::normalize_combo(key.code, key.modifiers);
-        if !app.keymap.contains_key(&combo) {
-            app.pending_g = true;
-            return;
-        }
+    if key.code == KeyCode::Char('g') && key.modifiers == KeyModifiers::NONE && action.is_none() {
+        app.pending_g = true;
+        return;
     }
 
     let had_count = !app.count_buffer.is_empty();
     let count = app.take_count() as usize;
 
-    if let Some(&action) = app
-        .keymap
-        .get(&keys::normalize_combo(key.code, key.modifiers))
-    {
+    if let Some(action) = action {
+        if action == Action::CopyMode && key.kind != KeyEventKind::Press {
+            return;
+        }
         // Clear ephemeral status the moment a real action fires.
         app.status_message = None;
         let half_page = ((term_height.saturating_sub(2) / 2) as usize).max(1);
@@ -380,7 +436,8 @@ fn dispatch(
         (_, Action::LineJumpPrompt) => app.start_line_prompt(),
         (AppState::Viewing, Action::NextLink) => app.cycle_link(1, page),
         (AppState::Viewing, Action::PrevLink) => app.cycle_link(-1, page),
-        (_, Action::NextLink) | (_, Action::PrevLink) => {}
+        (AppState::Viewing, Action::CopyMode) => app.copy_mode = true,
+        (_, Action::NextLink | Action::PrevLink | Action::CopyMode | Action::Help) => {}
         (_, Action::NavBack) => nav_step(app, tx, NavDir::Back),
         (_, Action::NavForward) => nav_step(app, tx, NavDir::Forward),
     }
@@ -556,6 +613,7 @@ fn handle_image_decoded(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use ratatui::{Terminal, backend::TestBackend};
     use std::fs as stdfs;
     use std::path::Path;
 
@@ -586,6 +644,160 @@ mod tests {
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn shortcut_help_scrolls_and_returns_to_the_same_document_position() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "First paragraph\n\nSecond paragraph".into(), None);
+        app.scroll = 1;
+        app.status_message = Some("No match".into());
+        app.count_buffer = "3".into();
+        let (tx, _) = mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(64, 8)).unwrap();
+
+        handle_key(&mut app, key('?'), &tx, 8);
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .to_string()
+                .contains("Keyboard shortcuts")
+        );
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &tx,
+            8,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("Copy mode"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            8,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("Second paragraph"));
+        assert_eq!(app.scroll, 1);
+        assert_eq!(app.status_message.as_deref(), Some("No match"));
+        assert_eq!(app.count_buffer, "3");
+    }
+
+    #[test]
+    fn backward_search_opens_with_ctrl_r() {
+        let mut app = App::new(Config::default());
+        let (tx, _) = mpsc::channel();
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        handle_key(&mut app, ctrl_r, &tx, 8);
+
+        assert_eq!(
+            app.search_input.unwrap().direction,
+            SearchDirection::Backward
+        );
+    }
+
+    #[test]
+    fn shortcut_help_shows_custom_bindings_and_preserves_reverse_search_override() {
+        let mut config = Config::default();
+        config
+            .keys
+            .insert("quit".into(), config::KeyBinding::Single("x".into()));
+        config.keys.insert(
+            "search_backward".into(),
+            config::KeyBinding::Single("?".into()),
+        );
+        let mut app = App::new(config);
+        let (tx, _) = mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(64, 30)).unwrap();
+
+        handle_key(&mut app, key('?'), &tx, 30);
+        assert_eq!(
+            app.search_input.as_ref().unwrap().direction,
+            SearchDirection::Backward
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            30,
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+            &tx,
+            30,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+
+        let screen = terminal.backend().to_string();
+        let quit_row = screen.lines().find(|row| row.contains("Quit")).unwrap();
+        assert!(quit_row.split_whitespace().any(|label| label == "x"));
+        assert!(!quit_row.split_whitespace().any(|label| label == "q"));
+    }
+
+    #[test]
+    fn shift_click_on_link_leaves_the_preview_unchanged() {
+        let mut app = App::new(Config::default());
+        app.set_content(
+            None,
+            "[link](notes.txt)".to_string(),
+            Some(PathBuf::from("/tmp")),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let (tx, _) = mpsc::channel();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 1,
+            modifiers: KeyModifiers::SHIFT,
+        };
+
+        handle_mouse(&mut app, click, &tx);
+
+        assert_eq!(app.selected_link, None);
+        assert!(app.status_message.is_none());
+
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                modifiers: KeyModifiers::NONE,
+                ..click
+            },
+            &tx,
+        );
+        assert_eq!(app.selected_link, Some(0));
+    }
+
+    #[test]
+    fn copy_mode_hides_line_numbers_without_changing_wraps() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "abcdefghijkl".to_string(), None);
+        let mut terminal = Terminal::new(TestBackend::new(12, 6)).unwrap();
+        let (tx, _) = mpsc::channel();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "1");
+
+        handle_key(&mut app, key('v'), &tx, 6);
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let first_row: String = (0..12).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert_eq!(first_row, "abcdefghi   ");
+        assert_eq!(buffer[(0, 2)].symbol(), "j");
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            6,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "1");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

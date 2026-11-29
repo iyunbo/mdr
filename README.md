@@ -11,7 +11,7 @@ A terminal markdown reader with vi-style keybindings.
 - Task lists, block quotes, horizontal rules, raw HTML text, and nested inline styles remain visible
 - Syntax-highlighted fenced code blocks via `syntect` (200+ languages); falls back to a single color for unknown languages
 - PNG, JPEG, GIF, and WebP images via the Kitty graphics protocol (Kitty / Ghostty / WezTerm); other terminals show an alt-text placeholder
-- Vi-style keys: `j`/`k`, count prefixes (`5j`, `12k`), `gg`/`G`, `:N` line jump, `/` and `?` search, `n`/`N` repeat
+- Vi-style keys: `j`/`k`, count prefixes (`5j`, `12k`), `gg`/`G`, `:N` line jump, `/` and `Ctrl+r` search, `n`/`N` repeat
 - Long lines wrap to the terminal width; navigation and mouse links follow the wrapped rows
 - Follow markdown links between files: `Tab` / `Shift+Tab` selects, `Enter` opens the target. Click a link with the mouse to follow it directly
 - Obsidian-style `[[WikiLink]]`, `[[WikiLink|alias]]`, `[[Note#section]]` resolved against the loaded file tree
@@ -60,13 +60,23 @@ mdr file.md          # open a file directly
 | `Tab` / `Shift+Tab`| select next / previous link in the preview    |
 | `Ctrl+O` / `[`     | navigate back through opened files            |
 | `Ctrl+]` / `]`     | navigate forward through opened files (some terminals swallow `Ctrl+]` — `]` always works) |
-| `/` / `?`          | search forward / backward                     |
+| `/` / `Ctrl+r`     | search forward / backward                     |
 | `n` / `N`          | repeat last search same / opposite direction  |
-| `Esc`              | cancel a `/`, `?` or `:` prompt               |
+| `v`                | toggle copy mode in an open document          |
+| `?` / `F1`         | show active keyboard shortcuts                |
+| `Esc`              | close help, exit copy mode, or cancel a prompt |
 | `q`, `Ctrl+C`      | quit                                          |
 
-`Tab` / `Shift+Tab` cycles through links in the preview; `Enter` follows the
-highlighted link. A left mouse click on a link opens it directly. To copy text, use **Shift+drag** — most terminals perform native selection even while mouse capture is active. Anchors
+Press `?` or `F1` to see your active shortcuts. Use the arrow keys to
+scroll and `Esc` to close help. An explicit `search_backward` binding in
+your config still takes effect.
+
+To copy text, press `v`, drag to select, then use your terminal's copy
+shortcut. Copy mode hides line numbers and lets the terminal handle the
+mouse. Press `Esc` or `v` to return to reading.
+
+Use `Tab` or `Shift+Tab` to cycle through links in the preview. Press `Enter`
+or click a link to open it. Anchors
 (`file.md#section`) strip to the file path. URLs are launched via the system
 browser (`open` on macOS, `xdg-open` on Linux). Obsidian wiki-links resolve
 by searching the loaded file tree for a matching `.md` filename
@@ -94,7 +104,7 @@ syntax_highlight = true          # default — set false to disable code-block h
 syntax_theme = "base16-ocean.dark"  # any syntect built-in theme name
 
 [ui]
-mouse = true             # default — set to false to keep terminal selection intact
+mouse = true             # default — enables mouse navigation while reading
 
 [keys]
 quit = "Q"               # string form

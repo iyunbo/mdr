@@ -18,6 +18,7 @@ pub struct PreviewParams<'a> {
     pub selected_link: Option<usize>,
     pub scroll: usize,
     pub title: &'a str,
+    pub copy_mode: bool,
     pub show_line_numbers: bool,
     pub line_number_color: Color,
 }
@@ -42,7 +43,12 @@ pub fn render(
     let title_area = chunks[0];
     let body_area = chunks[1];
 
-    let title = Paragraph::new(params.title).style(
+    let title_text = if params.copy_mode {
+        "Copy mode · Drag to select · Esc to exit"
+    } else {
+        params.title
+    };
+    let title = Paragraph::new(title_text).style(
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
@@ -74,7 +80,16 @@ pub fn render(
         .saturating_add(body_area.height as usize)
         .min(layout.total_rows());
     let mut visible = layout.rows()[start..end].to_vec();
-    suppress_image_gutters(&mut visible, start, &layout, params.images);
+    if params.copy_mode {
+        // Remove the gutter after wrapping so the same rows stay in view.
+        if layout.gutter_width() > 0 {
+            for line in &mut visible {
+                line.spans.remove(0);
+            }
+        }
+    } else {
+        suppress_image_gutters(&mut visible, start, &layout, params.images);
+    }
     frame.render_widget(Paragraph::new(visible), body_area);
 
     let image_requests = if let Some(picker) = picker
@@ -418,6 +433,7 @@ mod tests {
                         selected_link: None,
                         scroll: 0,
                         title: "t",
+                        copy_mode: false,
                         show_line_numbers: false,
                         line_number_color: Color::DarkGray,
                     },
@@ -468,6 +484,7 @@ mod tests {
                         selected_link: None,
                         scroll: 0,
                         title: "t",
+                        copy_mode: false,
                         show_line_numbers: true,
                         line_number_color: Color::DarkGray,
                     },

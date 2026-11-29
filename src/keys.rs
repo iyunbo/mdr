@@ -24,6 +24,8 @@ pub enum Action {
     PrevLink,
     NavBack,
     NavForward,
+    CopyMode,
+    Help,
 }
 
 impl Action {
@@ -48,6 +50,8 @@ impl Action {
         ("prev_link", Action::PrevLink),
         ("nav_back", Action::NavBack),
         ("nav_forward", Action::NavForward),
+        ("copy_mode", Action::CopyMode),
+        ("help", Action::Help),
     ];
 }
 
@@ -58,6 +62,9 @@ pub type KeyCombo = (KeyCode, KeyModifiers);
 /// but terminals report shifted ASCII as `Char('G') + SHIFT` on most
 /// platforms which would otherwise miss a `G` keymap entry.
 pub fn normalize_combo(code: KeyCode, mods: KeyModifiers) -> KeyCombo {
+    if code == KeyCode::BackTab {
+        return (KeyCode::Tab, mods | KeyModifiers::SHIFT);
+    }
     let mut m = mods;
     if matches!(code, KeyCode::Char(_)) {
         m.remove(KeyModifiers::SHIFT);
@@ -102,6 +109,7 @@ fn parse_key_code(s: &str) -> Option<KeyCode> {
         "End" | "end" => Some(KeyCode::End),
         "PageUp" | "pageup" => Some(KeyCode::PageUp),
         "PageDown" | "pagedown" => Some(KeyCode::PageDown),
+        "F1" | "f1" => Some(KeyCode::F(1)),
         s => {
             let mut chars = s.chars();
             let c = chars.next()?;
@@ -135,8 +143,40 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "prev_link" => Some(Action::PrevLink),
         "nav_back" | "history_back" => Some(Action::NavBack),
         "nav_forward" | "history_forward" => Some(Action::NavForward),
+        "copy_mode" => Some(Action::CopyMode),
+        "help" => Some(Action::Help),
         _ => None,
     }
+}
+
+pub fn binding_labels(keymap: &HashMap<KeyCombo, Action>, action: Action) -> Vec<String> {
+    let mut labels: Vec<String> = keymap
+        .iter()
+        .filter(|&(_, bound_action)| *bound_action == action)
+        .map(|(&(code, mods), _)| {
+            let mut label = String::new();
+            for (modifier, prefix) in [
+                (KeyModifiers::CONTROL, "Ctrl+"),
+                (KeyModifiers::ALT, "Alt+"),
+                (KeyModifiers::SHIFT, "Shift+"),
+            ] {
+                if mods.contains(modifier) {
+                    label.push_str(prefix);
+                }
+            }
+            label.push_str(&code.to_string());
+            label
+        })
+        .collect();
+    if action == Action::Top && !keymap.contains_key(&(KeyCode::Char('g'), KeyModifiers::NONE)) {
+        labels.push("gg".into());
+    }
+    if action == Action::Quit && !keymap.contains_key(&(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    {
+        labels.push("Ctrl+c".into());
+    }
+    labels.sort_unstable();
+    labels
 }
 
 pub struct KeymapResult {
@@ -167,6 +207,12 @@ pub fn build_keymap(config: &Config) -> KeymapResult {
                     ));
                     continue;
                 };
+                if matches!(combo, (KeyCode::Char('1'..='9'), KeyModifiers::NONE)) {
+                    warnings.push(format!(
+                        "Key '{key_str}' for action '{configured_name}' is reserved for count prefixes"
+                    ));
+                    continue;
+                }
                 if let Some(&(owner_name, owner_action)) = owners.get(&combo) {
                     if owner_action != action {
                         warnings.push(format!(
@@ -179,6 +225,13 @@ pub fn build_keymap(config: &Config) -> KeymapResult {
                 owners.insert(combo, (action_name, action));
             }
         }
+    }
+
+    // The new default must not take a key that an existing config already uses.
+    if !config.keys.contains_key("search_backward") {
+        keymap
+            .entry((KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .or_insert(Action::SearchBackward);
     }
 
     let mut unknown_actions: Vec<&str> = config
@@ -247,6 +300,11 @@ mod tests {
         let (code, mods) = normalize_combo(KeyCode::Tab, KeyModifiers::SHIFT);
         assert_eq!(code, KeyCode::Tab);
         assert_eq!(mods, KeyModifiers::SHIFT);
+        // Terminals can report Shift+Tab as BackTab.
+        assert_eq!(
+            normalize_combo(KeyCode::BackTab, KeyModifiers::SHIFT),
+            (code, mods)
+        );
     }
 
     #[test]
@@ -304,6 +362,39 @@ mod tests {
     }
 
     #[test]
+    fn default_backward_search_keeps_an_explicit_ctrl_r_binding() {
+        let mut config = Config::default();
+        config.keys.insert(
+            "nav_back".into(),
+            crate::config::KeyBinding::Single("Ctrl+r".into()),
+        );
+
+        let result = build_keymap(&config);
+
+        assert_eq!(
+            result
+                .keymap
+                .get(&(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Some(&Action::NavBack)
+        );
+        assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn count_prefix_is_not_advertised_as_a_shortcut() {
+        let mut config = Config::default();
+        config.keys.insert(
+            "help".into(),
+            crate::config::KeyBinding::Multiple(vec!["1".into(), "F1".into()]),
+        );
+
+        let result = build_keymap(&config);
+
+        assert_eq!(binding_labels(&result.keymap, Action::Help), ["F1"]);
+        assert_eq!(result.warnings.len(), 1);
+    }
+
+    #[test]
     fn action_all_has_declaration_order() {
         assert_eq!(
             Action::ALL,
@@ -328,6 +419,8 @@ mod tests {
                 ("prev_link", Action::PrevLink),
                 ("nav_back", Action::NavBack),
                 ("nav_forward", Action::NavForward),
+                ("copy_mode", Action::CopyMode),
+                ("help", Action::Help),
             ]
         );
     }
