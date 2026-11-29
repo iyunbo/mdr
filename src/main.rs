@@ -232,8 +232,18 @@ fn handle_app_msg(
 }
 
 fn handle_mouse(app: &mut App, m: MouseEvent, tx: &mpsc::Sender<AppMsg>) -> bool {
-    if app.state == AppState::Loading || app.copy_mode || m.modifiers.contains(KeyModifiers::SHIFT)
-    {
+    if app.copy_mode || m.modifiers.contains(KeyModifiers::SHIFT) {
+        return false;
+    }
+    if let Some(scroll) = &mut app.help_scroll {
+        match m.kind {
+            MouseEventKind::ScrollDown => *scroll = scroll.saturating_add(1),
+            MouseEventKind::ScrollUp => *scroll = scroll.saturating_sub(1),
+            _ => return false,
+        }
+        return true;
+    }
+    if app.state == AppState::Loading {
         return false;
     }
     match m.kind {
@@ -280,6 +290,22 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<AppMsg>, term_heig
             {
                 app.quit();
             }
+        }
+        return;
+    }
+    if let Some(scroll) = &mut app.help_scroll {
+        let page = usize::from(term_height.saturating_sub(2).max(1));
+        match key.code {
+            KeyCode::Esc => app.help_scroll = None,
+            KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(page),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(page),
+            KeyCode::Home => *scroll = 0,
+            KeyCode::End => *scroll = usize::MAX,
+            KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => app.quit(),
+            _ if action == Some(Action::Quit) => app.quit(),
+            _ => {}
         }
         return;
     }
@@ -378,6 +404,7 @@ fn dispatch(
     let count = count.max(1);
     match (app.state, action) {
         (_, Action::Quit) => app.quit(),
+        (_, Action::Help) => app.help_scroll = Some(0),
         (AppState::Loading, _) => {}
         (AppState::Viewing, Action::Down) => repeat(count, || app.scroll_down()),
         (AppState::Viewing, Action::Up) => repeat(count, || app.scroll_up()),
@@ -613,6 +640,96 @@ mod tests {
 
     fn key(c: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn shortcut_help_scrolls_and_returns_to_the_same_document_position() {
+        let mut app = App::new(Config::default());
+        app.set_content(None, "First paragraph\n\nSecond paragraph".into(), None);
+        app.scroll = 1;
+        let (tx, _) = mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(64, 8)).unwrap();
+
+        handle_key(&mut app, key('?'), &tx, 8);
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .to_string()
+                .contains("Keyboard shortcuts")
+        );
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+            &tx,
+            8,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("Copy mode"));
+
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            8,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("Second paragraph"));
+        assert_eq!(app.scroll, 1);
+    }
+
+    #[test]
+    fn backward_search_opens_with_ctrl_r() {
+        let mut app = App::new(Config::default());
+        let (tx, _) = mpsc::channel();
+        let ctrl_r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+
+        handle_key(&mut app, ctrl_r, &tx, 8);
+
+        assert_eq!(
+            app.search_input.unwrap().direction,
+            SearchDirection::Backward
+        );
+    }
+
+    #[test]
+    fn shortcut_help_shows_custom_bindings_and_preserves_reverse_search_override() {
+        let mut config = Config::default();
+        config
+            .keys
+            .insert("quit".into(), config::KeyBinding::Single("x".into()));
+        config.keys.insert(
+            "search_backward".into(),
+            config::KeyBinding::Single("?".into()),
+        );
+        let mut app = App::new(config);
+        let (tx, _) = mpsc::channel();
+        let mut terminal = Terminal::new(TestBackend::new(64, 30)).unwrap();
+
+        handle_key(&mut app, key('?'), &tx, 30);
+        assert_eq!(
+            app.search_input.as_ref().unwrap().direction,
+            SearchDirection::Backward
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            30,
+        );
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+            &tx,
+            30,
+        );
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+
+        let screen = terminal.backend().to_string();
+        let quit_row = screen.lines().find(|row| row.contains("Quit")).unwrap();
+        assert!(quit_row.split_whitespace().any(|label| label == "x"));
+        assert!(!quit_row.split_whitespace().any(|label| label == "q"));
     }
 
     #[test]

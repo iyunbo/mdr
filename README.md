@@ -11,7 +11,7 @@ A terminal markdown reader with vi-style keybindings.
 - Task lists, block quotes, horizontal rules, raw HTML text, and nested inline styles remain visible
 - Syntax-highlighted fenced code blocks via `syntect` (200+ languages); falls back to a single color for unknown languages
 - PNG, JPEG, GIF, and WebP images via the Kitty graphics protocol (Kitty / Ghostty / WezTerm); other terminals show an alt-text placeholder
-- Vi-style keys: `j`/`k`, count prefixes (`5j`, `12k`), `gg`/`G`, `:N` line jump, `/` and `?` search, `n`/`N` repeat
+- Vi-style keys: `j`/`k`, count prefixes (`5j`, `12k`), `gg`/`G`, `:N` line jump, `/` and `Ctrl+r` search, `n`/`N` repeat
 - Long lines wrap to the terminal width; navigation and mouse links follow the wrapped rows
 - Follow markdown links between files: `Tab` / `Shift+Tab` selects, `Enter` opens the target. Click a link with the mouse to follow it directly
 - Obsidian-style `[[WikiLink]]`, `[[WikiLink|alias]]`, `[[Note#section]]` resolved against the loaded file tree
@@ -60,11 +60,15 @@ mdr file.md          # open a file directly
 | `Tab` / `Shift+Tab`| select next / previous link in the preview    |
 | `Ctrl+O` / `[`     | navigate back through opened files            |
 | `Ctrl+]` / `]`     | navigate forward through opened files (some terminals swallow `Ctrl+]` — `]` always works) |
-| `/` / `?`          | search forward / backward                     |
+| `/` / `Ctrl+r`     | search forward / backward                     |
 | `n` / `N`          | repeat last search same / opposite direction  |
 | `v`                | toggle copy mode in an open document          |
-| `Esc`              | exit copy mode or cancel a `/`, `?` or `:` prompt |
+| `?` / `F1`         | show active keyboard shortcuts                |
+| `Esc`              | close help, exit copy mode, or cancel a prompt |
 | `q`, `Ctrl+C`      | quit                                          |
+
+Press `?` or `F1` to see your active shortcuts. Use the arrow keys to
+scroll and `Esc` to close help.
 
 To copy text, press `v`, drag to select, then use your terminal's copy
 shortcut. Copy mode hides line numbers and lets the terminal handle the

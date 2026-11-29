@@ -25,6 +25,7 @@ pub enum Action {
     NavBack,
     NavForward,
     CopyMode,
+    Help,
 }
 
 impl Action {
@@ -50,6 +51,7 @@ impl Action {
         ("nav_back", Action::NavBack),
         ("nav_forward", Action::NavForward),
         ("copy_mode", Action::CopyMode),
+        ("help", Action::Help),
     ];
 }
 
@@ -60,6 +62,9 @@ pub type KeyCombo = (KeyCode, KeyModifiers);
 /// but terminals report shifted ASCII as `Char('G') + SHIFT` on most
 /// platforms which would otherwise miss a `G` keymap entry.
 pub fn normalize_combo(code: KeyCode, mods: KeyModifiers) -> KeyCombo {
+    if code == KeyCode::BackTab {
+        return (KeyCode::Tab, mods | KeyModifiers::SHIFT);
+    }
     let mut m = mods;
     if matches!(code, KeyCode::Char(_)) {
         m.remove(KeyModifiers::SHIFT);
@@ -104,6 +109,7 @@ fn parse_key_code(s: &str) -> Option<KeyCode> {
         "End" | "end" => Some(KeyCode::End),
         "PageUp" | "pageup" => Some(KeyCode::PageUp),
         "PageDown" | "pagedown" => Some(KeyCode::PageDown),
+        "F1" | "f1" => Some(KeyCode::F(1)),
         s => {
             let mut chars = s.chars();
             let c = chars.next()?;
@@ -138,8 +144,39 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "nav_back" | "history_back" => Some(Action::NavBack),
         "nav_forward" | "history_forward" => Some(Action::NavForward),
         "copy_mode" => Some(Action::CopyMode),
+        "help" => Some(Action::Help),
         _ => None,
     }
+}
+
+pub fn binding_labels(keymap: &HashMap<KeyCombo, Action>, action: Action) -> Vec<String> {
+    let mut labels: Vec<String> = keymap
+        .iter()
+        .filter(|&(_, bound_action)| *bound_action == action)
+        .map(|(&(code, mods), _)| {
+            let mut label = String::new();
+            for (modifier, prefix) in [
+                (KeyModifiers::CONTROL, "Ctrl+"),
+                (KeyModifiers::ALT, "Alt+"),
+                (KeyModifiers::SHIFT, "Shift+"),
+            ] {
+                if mods.contains(modifier) {
+                    label.push_str(prefix);
+                }
+            }
+            label.push_str(&code.to_string());
+            label
+        })
+        .collect();
+    if action == Action::Top && !keymap.contains_key(&(KeyCode::Char('g'), KeyModifiers::NONE)) {
+        labels.push("gg".into());
+    }
+    if action == Action::Quit && !keymap.contains_key(&(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    {
+        labels.push("Ctrl+c".into());
+    }
+    labels.sort_unstable();
+    labels
 }
 
 pub struct KeymapResult {
@@ -250,6 +287,11 @@ mod tests {
         let (code, mods) = normalize_combo(KeyCode::Tab, KeyModifiers::SHIFT);
         assert_eq!(code, KeyCode::Tab);
         assert_eq!(mods, KeyModifiers::SHIFT);
+        // Terminals can report Shift+Tab as BackTab.
+        assert_eq!(
+            normalize_combo(KeyCode::BackTab, KeyModifiers::SHIFT),
+            (code, mods)
+        );
     }
 
     #[test]
@@ -332,6 +374,7 @@ mod tests {
                 ("nav_back", Action::NavBack),
                 ("nav_forward", Action::NavForward),
                 ("copy_mode", Action::CopyMode),
+                ("help", Action::Help),
             ]
         );
     }

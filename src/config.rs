@@ -143,7 +143,7 @@ impl Default for Config {
                 ),
                 (
                     "search_backward".to_string(),
-                    KeyBinding::Single("?".to_string()),
+                    KeyBinding::Single("Ctrl+r".to_string()),
                 ),
                 (
                     "repeat_next".to_string(),
@@ -191,6 +191,10 @@ impl Default for Config {
                     KeyBinding::Multiple(vec!["Ctrl+]".to_string(), "]".to_string()]),
                 ),
                 ("copy_mode".to_string(), KeyBinding::Single("v".to_string())),
+                (
+                    "help".to_string(),
+                    KeyBinding::Multiple(vec!["?".to_string(), "F1".to_string()]),
+                ),
             ]),
         }
     }

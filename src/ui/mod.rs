@@ -1,16 +1,23 @@
 pub mod file_tree;
+mod help;
 pub mod preview;
 
 use crate::app::{App, AppState, SearchDirection};
+use crate::keys::{Action, binding_labels};
 use crate::markdown::color_from_str;
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Style},
-    widgets::Paragraph,
+    widgets::{Clear, Paragraph},
 };
+use unicode_width::UnicodeWidthStr;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
+    if let Some(scroll) = &mut app.help_scroll {
+        help::render(frame, scroll, &app.keymap);
+        return;
+    }
     let area = frame.area();
     let (main_area, status_area, error_area) = split_layout(area, app);
 
@@ -18,6 +25,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         AppState::Browsing => draw_browsing(frame, main_area, app),
         AppState::Viewing => draw_viewing(frame, main_area, app),
         AppState::Loading => draw_loading(frame, main_area),
+    }
+
+    if !app.copy_mode
+        && app.state != AppState::Loading
+        && app.search_input.is_none()
+        && app.line_prompt.is_none()
+        && let Some(key) = binding_labels(&app.keymap, Action::Help).first()
+    {
+        let hint = format!(" {key} Help");
+        let width = hint.width() as u16;
+        if main_area.height > 0 && main_area.width >= width + 8 {
+            let hint_area = Rect::new(main_area.right() - width, main_area.y, width, 1);
+            frame.render_widget(Clear, hint_area);
+            frame.render_widget(
+                Paragraph::new(hint).style(Style::default().fg(Color::Gray)),
+                hint_area,
+            );
+        }
     }
 
     if let Some(area) = status_area {
