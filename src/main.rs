@@ -334,6 +334,11 @@ fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::Sender<AppMsg>, term_heig
         return;
     }
 
+    if action == Some(Action::Help) {
+        app.help_scroll = Some(0);
+        return;
+    }
+
     // `gg` chord — first `g` is recorded as pending; second `g` jumps to top
     // (or to line N if a count prefix is buffered, e.g. `5gg`).
     if app.pending_g {
@@ -404,7 +409,6 @@ fn dispatch(
     let count = count.max(1);
     match (app.state, action) {
         (_, Action::Quit) => app.quit(),
-        (_, Action::Help) => app.help_scroll = Some(0),
         (AppState::Loading, _) => {}
         (AppState::Viewing, Action::Down) => repeat(count, || app.scroll_down()),
         (AppState::Viewing, Action::Up) => repeat(count, || app.scroll_up()),
@@ -433,7 +437,7 @@ fn dispatch(
         (AppState::Viewing, Action::NextLink) => app.cycle_link(1, page),
         (AppState::Viewing, Action::PrevLink) => app.cycle_link(-1, page),
         (AppState::Viewing, Action::CopyMode) => app.copy_mode = true,
-        (_, Action::NextLink | Action::PrevLink | Action::CopyMode) => {}
+        (_, Action::NextLink | Action::PrevLink | Action::CopyMode | Action::Help) => {}
         (_, Action::NavBack) => nav_step(app, tx, NavDir::Back),
         (_, Action::NavForward) => nav_step(app, tx, NavDir::Forward),
     }
@@ -647,6 +651,8 @@ mod tests {
         let mut app = App::new(Config::default());
         app.set_content(None, "First paragraph\n\nSecond paragraph".into(), None);
         app.scroll = 1;
+        app.status_message = Some("No match".into());
+        app.count_buffer = "3".into();
         let (tx, _) = mpsc::channel();
         let mut terminal = Terminal::new(TestBackend::new(64, 8)).unwrap();
 
@@ -677,6 +683,8 @@ mod tests {
         terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
         assert!(terminal.backend().to_string().contains("Second paragraph"));
         assert_eq!(app.scroll, 1);
+        assert_eq!(app.status_message.as_deref(), Some("No match"));
+        assert_eq!(app.count_buffer, "3");
     }
 
     #[test]

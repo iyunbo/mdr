@@ -207,6 +207,12 @@ pub fn build_keymap(config: &Config) -> KeymapResult {
                     ));
                     continue;
                 };
+                if matches!(combo, (KeyCode::Char('1'..='9'), KeyModifiers::NONE)) {
+                    warnings.push(format!(
+                        "Key '{key_str}' for action '{configured_name}' is reserved for count prefixes"
+                    ));
+                    continue;
+                }
                 if let Some(&(owner_name, owner_action)) = owners.get(&combo) {
                     if owner_action != action {
                         warnings.push(format!(
@@ -219,6 +225,13 @@ pub fn build_keymap(config: &Config) -> KeymapResult {
                 owners.insert(combo, (action_name, action));
             }
         }
+    }
+
+    // The new default must not take a key that an existing config already uses.
+    if !config.keys.contains_key("search_backward") {
+        keymap
+            .entry((KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .or_insert(Action::SearchBackward);
     }
 
     let mut unknown_actions: Vec<&str> = config
@@ -346,6 +359,39 @@ mod tests {
         // `g` is no longer a single-key binding; the chord is handled in main.rs.
         assert_eq!(map.get(&(KeyCode::Char('g'), KeyModifiers::NONE)), None);
         assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn default_backward_search_keeps_an_explicit_ctrl_r_binding() {
+        let mut config = Config::default();
+        config.keys.insert(
+            "nav_back".into(),
+            crate::config::KeyBinding::Single("Ctrl+r".into()),
+        );
+
+        let result = build_keymap(&config);
+
+        assert_eq!(
+            result
+                .keymap
+                .get(&(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            Some(&Action::NavBack)
+        );
+        assert!(result.warnings.is_empty());
+    }
+
+    #[test]
+    fn count_prefix_is_not_advertised_as_a_shortcut() {
+        let mut config = Config::default();
+        config.keys.insert(
+            "help".into(),
+            crate::config::KeyBinding::Multiple(vec!["1".into(), "F1".into()]),
+        );
+
+        let result = build_keymap(&config);
+
+        assert_eq!(binding_labels(&result.keymap, Action::Help), ["F1"]);
+        assert_eq!(result.warnings.len(), 1);
     }
 
     #[test]

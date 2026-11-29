@@ -142,10 +142,6 @@ impl Default for Config {
                     KeyBinding::Single("/".to_string()),
                 ),
                 (
-                    "search_backward".to_string(),
-                    KeyBinding::Single("Ctrl+r".to_string()),
-                ),
-                (
                     "repeat_next".to_string(),
                     KeyBinding::Single("n".to_string()),
                 ),

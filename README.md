@@ -68,7 +68,8 @@ mdr file.md          # open a file directly
 | `q`, `Ctrl+C`      | quit                                          |
 
 Press `?` or `F1` to see your active shortcuts. Use the arrow keys to
-scroll and `Esc` to close help.
+scroll and `Esc` to close help. An explicit `search_backward` binding in
+your config still takes effect.
 
 To copy text, press `v`, drag to select, then use your terminal's copy
 shortcut. Copy mode hides line numbers and lets the terminal handle the
